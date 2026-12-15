@@ -3025,7 +3025,6 @@ static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     const auto& g = m.g;
     const int64_t T = batch->n_tok, hd = m.c.head_dim;
     if (T <= 0 || m.zero) return;   /* an attention-zero rank keeps no keys (its cache is zeroed) */
-    if (d.last_tap_T == T && d.last_tap_rn == 0 && batch->n_out == 0) return;
     const auto* kb = kv_batch(batch, d.kv);
     if (!kb || !kb->slot_mapping) {
         rad_step_fail(x, "deepseek41: the DSpark cache has no slots on a context pass");
@@ -3409,12 +3408,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
     const int ced_skip_after = ced_skip_after_layer(c, batch);
     int64_t tap_r0 = 0, tap_rn = T;
     if (m.dsp.on && !m.zero) {
-        if (ced_skip_after >= 0) {
-            tap_r0 = 0;
-            tap_rn = 0;
-        } else {
-            dsp_context_span(c, batch, &tap_r0, &tap_rn);
-        }
+        /* Under a CED skip too: the context pass's batch carries no n_ahead, so its recording key
+         * cannot tell a skipped chunk from a full one, and it must issue the same span either
+         * way. The rows it then stores from taps the skip left unwritten lie in the chunk's last
+         * window + 32 positions, with >= (n_layer - max_kv_src - 1) * window prompt tokens still to
+         * come before any draft reads the drafter's window: never read, as the trunk's own
+         * skipped window KV. */
+        dsp_context_span(c, batch, &tap_r0, &tap_rn);
         m.dsp.last_tap_r0 = tap_r0;
         m.dsp.last_tap_rn = tap_rn;
         m.dsp.last_tap_T  = T;

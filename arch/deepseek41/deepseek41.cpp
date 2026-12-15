@@ -332,6 +332,11 @@ struct Layer {
      * four (or three, opted in: ar_pcn_world). Declared beside pcn_a; the step takes it only
      * while the row count is inside its cap. */
     rad_op ar_pcn_a = 0;
+    /* RADIANCE_DS41_FUSE_CONN=1 (conn_hq): cn_a, pcn_a and ar_pcn_a's had_quant_act_i8g forms,
+     * which also write the int8 pair qkv_multi reads. 0 unset, unserved, or without qkv_multi;
+     * a step takes them only at conn_rows or fewer. */
+    rad_op cn_aq = 0, pcn_aq = 0, ar_pcn_aq = 0;
+    int64_t conn_rows = 0;
     /* The same form for pcn_f at three ranks, opted in: the attention's all-reduce with it. */
     rad_op ar_pcn_f = 0;
     rad_weight ffn_norm = 0;
@@ -508,6 +513,7 @@ struct Model {
     bool dedup_q = false;
     bool qkv_multi = false;
     bool idx_short = false;
+    bool fuse_conn = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
      * which changes a byte of the output. Unset or 0, the program is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
@@ -929,6 +935,44 @@ static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows,
                    RAD_F64("eps", m.c.eps), RAD_INT("world_size", m.g.world),
                    RAD_STR("dtype", "bf16"), RAD_INT("wire", wire) },
                  { w }, { in, h, post, comb, pre }, { out, in, x, y });
+}
+
+/* RADIANCE_DS41_FUSE_CONN=1: the had_quant_act_i8g forms of a layer's cn_a, pcn_a and ar_pcn_a,
+ * declared at qkv_multi's rows beside the plain forms (which wider steps keep). Each also writes
+ * the attention input's int8 pair (qm_q8_d, qm_s8_d) byte for byte as qkv_multi_q would, so a
+ * step that issues one skips that quantiser. The all-reduce form is a collective: it is declared
+ * only where every rank has heads (no attention-zero rank keeps the plain form) and on the exact
+ * wire its row serves, so every rank takes the same kernel on a step. */
+static void conn_hq(RadBuilder* b, const Model& m, Layer& L, int64_t rows, rad_buf in, rad_buf h1,
+                    rad_buf post, rad_buf comb, rad_buf h0, rad_buf pre, rad_buf xc, rad_buf xn) {
+    if (!m.fuse_conn || m.zero || !L.qkv_multi || !L.qkv_multi_q || !L.attn_norm || rows < 1) return;
+    if ((m.c.n_embd % RAD_SCALE_GROUP) != 0) return;
+    const std::vector<RadParam> ps = { RAD_RANGE("M", 1, rows), RAD_INT("n", m.c.n_embd),
+                                       RAD_INT("hc", m.c.hc), RAD_F64("eps", m.c.eps),
+                                       RAD_STR("dtype", "bf16"), RAD_INT("group", RAD_SCALE_GROUP) };
+    if (L.cn_a)
+        L.cn_aq = fused(b, "mhc_collapse_rmsnorm_had_quant_i8g", ps, { L.attn_norm }, { h0, pre },
+                        { xc, m.qm_q8_d, m.qm_s8_d, xn });
+    if (L.pcn_a)
+        L.pcn_aq = fused(b, "mhc_post_collapse_rmsnorm_had_quant_i8g", ps, { L.attn_norm },
+                         { in, h1, post, comb, pre }, { h0, xc, m.qm_q8_d, m.qm_s8_d, xn });
+    if (L.ar_pcn_a && m.g.wire_exact && m.g.attn_world == m.g.world) {
+        const int64_t ar_rows = std::min<int64_t>(rows, ar_pcn_max_rows());
+        if (ar_rows >= 1)
+            L.ar_pcn_aq = fused(b, "ar_mhc_post_collapse_rmsnorm_had_quant_i8g",
+                                { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd),
+                                  RAD_INT("hc", m.c.hc), RAD_F64("eps", m.c.eps),
+                                  RAD_INT("world_size", m.g.world), RAD_STR("dtype", "bf16"),
+                                  RAD_INT("wire", 0), RAD_INT("group", RAD_SCALE_GROUP) },
+                                { L.attn_norm }, { in, h1, post, comb, pre },
+                                { h0, in, xc, m.qm_q8_d, m.qm_s8_d, xn });
+    }
+    if (L.cn_aq || L.pcn_aq || L.ar_pcn_aq) L.conn_rows = rows;
+}
+/* The row the connection's had_quant form serves to: conn_rows, and ar_pcn_max_rows for the
+ * all-reduce one. */
+static bool conn_hq_rows(const Layer& L, int64_t T, bool ar) {
+    return T >= 1 && T <= L.conn_rows && (!ar || T <= ar_pcn_max_rows());
 }
 
 /* The shared expert is split by width, and a rank's K slice of its down projection must fall on
@@ -1798,6 +1842,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                        { RAD_RANGE("M", 1, m_hi), RAD_INT("n", D),
                                          RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
                                        {}, { m.xn }, { m.qm_q8_d, m.qm_s8_d });
+                    conn_hq(b, m, L, m_hi, m.act.x, m.h1, m.post, m.comb, m.h0, m.pre_f, m.xcol, m.xn);
                 }
             }
             if (m_hi >= 1 && L.i_score &&
@@ -2119,11 +2164,13 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
                       RAD_INT("src0", 0), RAD_INT("src1", 0) },
                     { L.wq_a, m.wsc.at(L.wq_a), L.wkv, m.wsc.at(L.wkv) },
                     { m.qm_q8_d, m.qm_s8_d }, { d.qr, d.kv_ });
-                if (L.qkv_multi)
+                if (L.qkv_multi) {
                     L.qkv_multi_q = op(b, "had_quant_act_i8g",
                                        { RAD_RANGE("M", 1, m_hi), RAD_INT("n", D),
                                          RAD_INT("group", RAD_SCALE_GROUP), RAD_STR("dtype", "bf16") },
                                        {}, { d.xn }, { m.qm_q8_d, m.qm_s8_d });
+                    conn_hq(b, m, L, m_hi, d.act.x, d.h1, d.post, d.comb, d.h0, d.pre_f, d.x, d.xn);
+                }
             }
         }
         L.kv_f = norm_rope_rt(b, m, Q, L.kv_norm, hd, 32, "fp8_e4m3", "ue8m0", d.kv_, d.kvn, m.cs_a);
@@ -2667,6 +2714,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT")) m.idx_short = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_FUSE_CONN")) m.fuse_conn = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
@@ -3036,27 +3084,40 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     RAD_ISSUE_N(x, d.poff_op, T, brows(d.poff, T));
     RAD_ISSUE_N(x, d.apos_op, T, pos, brows(d.poff, T), brows(d.apos, T));
 
+    /* Set where the previous stage's tail issued a connection's had_quant form (conn_hq). */
+    bool conn_fed = false;
     for (size_t si = 0; si < d.st.size(); ++si) {
         const auto& L = d.st[si];
+        bool fed_q = conn_fed;
+        conn_fed = false;
         const bool late = !m.zero;
         const auto mix_a = [&] {
             RAD_ISSUE_N(x, L.mix_a, T, brows(d.h0, T), RAD_W(L.hc_a_fn), RAD_W(L.hc_a_scale),
                         RAD_W(L.hc_a_base), brows(d.pre_a, T), brows(d.post, T), brows(d.comb, T));
         };
-        if (L.cn_a)
+        if (L.cn_aq && conn_hq_rows(L, T, false)) {
+            RAD_ISSUE_N(x, L.cn_aq, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(L.attn_norm), brows(m.qm_q8_d, T), brows(m.qm_s8_d, T), brows(d.xn, T));
+            fed_q = true;
+        } else if (L.cn_a) {
             RAD_ISSUE_N(x, L.cn_a, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
                         RAD_W(L.attn_norm), brows(d.xn, T));
+            fed_q = false;
+        }
         else if (L.col_a)
             RAD_ISSUE_N(x, L.col_a, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
         if (!late) mix_a();
         if (m.zero) {
             RAD_ISSUE_N(x, L.attn_fill, T, brows(d.attn_out, T));
         } else {
-            if (L.norm_a) RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
+            if (L.norm_a) {
+                RAD_ISSUE_N(x, L.norm_a, T, brows(d.x, T), RAD_W(L.attn_norm), brows(d.xn, T));
+                fed_q = false;
+            }
             if (L.qkv_multi && L.qkv_multi_q && T <= 16) {
                 const RadOperand aq = brows(m.qm_q8_d, T);
                 const RadOperand as = brows(m.qm_s8_d, T);
-                RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(d.xn, T), aq, as);
+                if (!fed_q) RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(d.xn, T), aq, as);
                 RAD_ISSUE_N(x, L.qkv_multi, T, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
                             RAD_W(L.wq_a), RAD_W(m.wsc.at(L.wq_a)), RAD_W(L.wkv), RAD_W(m.wsc.at(L.wkv)),
                             RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
@@ -3148,11 +3209,21 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         const Layer* nx = si + 1 < d.st.size() ? &d.st[si + 1] : nullptr;
         const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
         if (L.pf_a && hand_ar) prefetch_beside(x, L.pf_a, L.pf_a_w, T);
-        if (nx && nx->ar_pcn_a && hand_ar)
+        if (nx && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq && conn_hq_rows(*nx, T, true)) {
+            RAD_ISSUE_N(x, nx->ar_pcn_aq, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(nx->attn_norm), brows(m.qm_q8_d, T), brows(m.qm_s8_d, T), brows(d.xn, T));
+            conn_fed = true;
+        } else if (nx && nx->ar_pcn_a && hand_ar)
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
                         RAD_W(nx->attn_norm), brows(d.xn, T));
-        else if (nx && nx->pcn_a)
+        else if (nx && nx->pcn_aq && conn_hq_rows(*nx, T, false)) {
+            RAD_ISSUE_N(x, nx->pcn_aq, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        RAD_W(nx->attn_norm), brows(m.qm_q8_d, T), brows(m.qm_s8_d, T), brows(d.xn, T));
+            conn_fed = true;
+        } else if (nx && nx->pcn_a)
             RAD_ISSUE_N(x, nx->pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
                         RAD_W(nx->attn_norm), brows(d.xn, T));
@@ -3334,9 +3405,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
         m.dsp.last_tap_T  = T;
     }
 
+    /* Set where the previous layer's tail issued a connection's had_quant form (conn_hq). */
+    bool conn_fed = false;
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
+        bool fed_q = conn_fed;
+        conn_fed = false;
         /* The short selection only where the full path keeps every reachable position: the live
          * width (keyed through max_ctx_len and max_q_len, as i_score's) within topk and, under a
          * candidate layer, within its kept blocks. Layers at the candidate's ratio decide alike,
@@ -3393,9 +3468,15 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_W(L.hc_a_base), brows(m.pre_a, T), brows(m.post, T), brows(m.comb, T));
         };
         const auto col_a = [&] {
-            if (L.cn_a)
+            if (L.cn_aq && conn_hq_rows(L, T, false)) {
+                RAD_ISSUE_N(x, L.cn_aq, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                            RAD_W(L.attn_norm), brows(m.qm_q8_d, T), brows(m.qm_s8_d, T), brows(m.xn, T));
+                fed_q = true;
+            } else if (L.cn_a) {
                 RAD_ISSUE_N(x, L.cn_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                             RAD_W(L.attn_norm), brows(m.xn, T));
+                fed_q = false;
+            }
             /* 0 under pcn_a: issued for the previous post_f. The attention-zero rank's fused
              * form (three ranks, opted in) has collapsed already on the steps that took it. */
             else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= ar_pcn_max_rows()))
@@ -3408,8 +3489,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (ced_stop) break;
             RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
         } else {
-            if (L.norm_a)
+            if (L.norm_a) {
                 RAD_ISSUE_N(x, L.norm_a, T, brows(m.xcol, T), RAD_W(L.attn_norm), brows(m.xn, T));
+                fed_q = false;
+            }
             const rad_buf cs = r > 0 ? m.cs_b : m.cs_a;
             /* The compressor (at a kv source) and the indexer (at an index source) read xn and qrn
              * as the query and key chains do, and their only order with them is the compressed
@@ -3630,7 +3713,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src && !L.qkv_multi_has_c) c_gemm();
                 const RadOperand aq = brows(m.qm_q8_d, T);
                 const RadOperand as = brows(m.qm_s8_d, T);
-                RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(m.xn, T), aq, as);
+                if (!fed_q) RAD_ISSUE_N(x, L.qkv_multi_q, T, brows(m.xn, T), aq, as);
                 RAD_ISSUE_N(x, L.qkv_multi, T, aq, as, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
                             RAD_W(L.wq_a), RAD_W(m.wsc.at(L.wq_a)), RAD_W(L.wkv), RAD_W(m.wsc.at(L.wkv)),
                             L.qkv_multi_has_c ? RAD_W(L.comp_w) : RAD_NONE,
@@ -3750,11 +3833,21 @@ static void step(RadCtx* x, const RadBatch* batch) {
         if (L.pf_a && hand_ar)
             prefetch_beside(x, L.pf_a, L.pf_a_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
-        if (nx && nx->ar_pcn_a && hand_ar)
+        if (nx && nx->ar_pcn_a && hand_ar && nx->ar_pcn_aq && conn_hq_rows(*nx, T, true)) {
+            RAD_ISSUE_N(x, nx->ar_pcn_aq, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                        RAD_W(nx->attn_norm), brows(m.qm_q8_d, T), brows(m.qm_s8_d, T), brows(m.xn, T));
+            conn_fed = true;
+        } else if (nx && nx->ar_pcn_a && hand_ar)
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));
-        else if (nx && nx->pcn_a)
+        else if (nx && nx->pcn_aq && conn_hq_rows(*nx, T, false)) {
+            RAD_ISSUE_N(x, nx->pcn_aq, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
+                        brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
+                        RAD_W(nx->attn_norm), brows(m.qm_q8_d, T), brows(m.qm_s8_d, T), brows(m.xn, T));
+            conn_fed = true;
+        } else if (nx && nx->pcn_a)
             RAD_ISSUE_N(x, nx->pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),
                         RAD_W(nx->attn_norm), brows(m.xn, T));

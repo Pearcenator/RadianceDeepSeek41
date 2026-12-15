@@ -1,6 +1,8 @@
 # 4 x 32 GiB Radeon AI PRO R9700; 256 GiB installed host RAM.
 # Starting template, not a fit guarantee. Edit model path before starting.
 # See DEEPSEEK41_RDNA4.md for NVMe, pinning and smoke-test notes.
+# Start the server with RADIANCE_DS41_CED_SKIP=1 in its environment (lossless prefill skip;
+# it engages only on prompt chunks that write no checkpoint, hence checkpoint-interval 65536).
 server:
   host: 127.0.0.1
   port: 11438
@@ -24,7 +26,7 @@ models:
     max-num-batched-tokens: 8192
     kv-cache-dtype: fp8
     draft-expert-placement: auto
-    checkpoint-interval: 8192
+    checkpoint-interval: 65536
     checkpoint-draft-window: true
     prefill-span: 4
     prefill-span-min: 0
@@ -37,7 +39,11 @@ models:
     num-speculative-tokens: 5
     draft-coupling: on
     draft-verify: traversal
-    draft-depth: fixed
+    # Verify 3 of the drafter's 5 tokens every step (measured faster than 5).
+    draft-depth: adaptive
+    draft-depth-stop: 0
+    draft-depth-min: 3
+    draft-depth-max: 3
     # Supply a matching expert profile before comparing to the Wave 4 benchmark.
     # expert-profile: /models/ds41-expert-profile.json
     expert-pin-top: 0.0245

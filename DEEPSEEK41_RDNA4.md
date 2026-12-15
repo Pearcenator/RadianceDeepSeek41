@@ -24,4 +24,13 @@ All nine templates passed Radiance's config parser. The Wave 4 benchmark used a 
 2. Run `radiance --config configs/ds41-tp2-128gib.yaml --check` (substitute the chosen file). This validates the file, not device discovery or allocation. Start with an empty GPU, no other large processes, and one short text request. Inspect the startup placement report and logs for allocation success, correct GPU count, KV capacity and file-backed expert placement. Increase context or batch only after measuring peak RAM/VRAM and request latency. If allocation fails, lower batch, sequence count and/or context and inspect pinned host/disk budgets; do not assume more swap will make GPU-pinned memory fit.
 3. To compare with Wave 4, use the original benchmark config and matching expert profile, workload, flags and hardware. Do not compare a disk-backed one-card run directly with the measured four-card result.
 
+## Wave 5-8 settings
+
+The [TP4 / 256](configs/ds41-tp4-256gib.yaml) preset carries the Dec 15, 2026 settings. Both are lossless (no change to the output distribution):
+
+- `RADIANCE_DS41_CED_SKIP=1` (environment variable) skips layer-20 context work that the prompt pass does not need. It engages only on prompt chunks that write no checkpoint, so the preset sets `checkpoint-interval: 65536`. On four R9700 cards, 64K cold prefill went from 3,233 to 5,825 tok/s. A probe at 16K, 32K, 60K and a 32K prefix-cache resume produced identical tokens with and without it (maximum log-probability difference 0.00000).
+- `draft-depth: adaptive` with `draft-depth-min: 3`, `draft-depth-max: 3` and `draft-depth-stop: 0` verifies 3 of the drafter's 5 tokens each step. Steady decode rose from 79.5 to 83.8 tok/s, and aggregate throughput at 8 and 16 concurrent requests rose about 13%.
+
+Other presets keep speculative decoding off and the default checkpoint interval; the environment variable does nothing there unless a chunk writes no checkpoint.
+
 See [upstream build instructions](https://codeberg.org/StillDeadcode/radiance) and the model card for the baseline and quantization details.

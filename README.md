@@ -10,11 +10,11 @@ This branch packages the DeepSeek-V4.1-Flash-1214 RDNA4 engine patch with exampl
 
 Use the [RDNA4 setup guide](DEEPSEEK41_RDNA4.md) and [model download](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD). The low-RAM configs are parser-checked starting points, not benchmarked fit claims.
 
-Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, one pass): 101.6 tok/s single-request decode (weighted task mix), 137 ms time to first token, and 3,272 tok/s prefill on a 47,100-token prompt. The test config matches the [256 GiB preset](configs/ds41-tp4-256gib.yaml) except that it also loads a locally measured expert-usage profile (`expert-profile`) and sets sampling defaults.
+Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, Dec 15, 2026): 105.3 tok/s single-request decode (weighted task mix), 133 ms time to first token, and 5,752 tok/s cold prefill at the 64K depth (8.2 s to first token on a 47,000-token prompt, down from 14.8 s). Aggregate throughput at 1 / 4 / 8 / 16 concurrent requests: 83.0 / 141.5 / 174.6 / 194.4 tok/s. The test config matches the [256 GiB preset](configs/ds41-tp4-256gib.yaml) except that it also loads a locally measured expert-usage profile (`expert-profile`) and sets sampling defaults. Start the server with `RADIANCE_DS41_CED_SKIP=1` to get the prefill number; see the [setup guide](DEEPSEEK41_RDNA4.md#wave-5-8-settings).
 
-### Known issues
+### Gate status
 
-- The strict RDNA4 ISA audit (`radisa`, zero-spill policy) reports 125 findings, all in foundation kernels: `r4d_gemm_iqr.hip` (65 small scratch spills of 8 to 476 bytes, plus 2 `MISSING_ALU_WAIT`), `r4d_hc_bf16.hip` (36 `CHAIN_MISSING_DCACHE_INV`), `r4d_gemm_i8a8.hip` (10 spills), `r4d_mla_sink.hip` (9 spills) and `r4d_gemm_bf16_nt_m64.hip` (3 `CHAIN_MISSING_DCACHE_INV`). The server runs and the CPU math tests pass, but these must be fixed before the engine branch goes upstream as a Radiance PR.
+- The strict RDNA4 ISA audit (`radisa`, zero-spill policy) passes with 0 spills and 0 findings across 948 kernels, `chain_scalar_audit --check` passes, and the CPU `radmath` tests pass (`scripts/ci/run_radmath_ci.sh`).
 
 ## Upstream Radiance overview
 

@@ -14,7 +14,8 @@ Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.
 
 ### Gate status
 
-- The strict RDNA4 ISA audit (`radisa`, zero-spill policy) passes with 0 spills and 0 findings across 948 kernels, `chain_scalar_audit --check` passes, and the CPU `radmath` tests pass (`scripts/ci/run_radmath_ci.sh`).
+- The strict RDNA4 ISA audit (`radisa`, zero-spill policy) passes with 0 spills and 0 findings across 948 kernels at the first release, `chain_scalar_audit --check` passes, and the CPU `radmath` tests pass (`scripts/ci/run_radmath_ci.sh`).
+- Wave 5-8 update (2026-12-15): the four kernel units changed since the first release (`libgeneric/gen_glm.hip`, `libr4d/r4d_ar_mhc_pcn.hip`, `libr4d/r4d_ds41_elem.hip`, `libr4d/r4d_ds41_sparse.hip`) pass strict `radisa` with 0 spills across 524 kernels, and `chain_scalar_audit --check` passes (241 chained kernels).
 
 ## Upstream Radiance overview
 

@@ -312,6 +312,10 @@ struct Layer {
     rad_op k_gemm = 0, k_norm = 0, k_rope = 0, k_q = 0, k_st = 0;
     rad_op l_rope = 0, l_q = 0, l_st = 0, c_tail = 0;
     rad_op i_q = 0, i_rope = 0, i_qq = 0, i_w = 0, i_score = 0, i_cand = 0, i_topk = 0;
+    /* RADIANCE_DS41_INDEX_SHORT=1: ds41_index_short_sel, issued in place of the query, weights,
+     * scores, candidates and selection while every reachable position fits in topk (and every
+     * candidate block is kept), where the full path selects them all. 0 unset or undeclared. */
+    rad_op i_short = 0;
     /* index_score over run p of a step's rows (row_part p); i_runs[0] is i_score. */
     std::vector<rad_op> i_runs;
     rad_op attn = 0, o_rope = 0, o_q = 0, o_a_cp = 0, o_b = 0, post_a = 0, attn_fill = 0, ar_attn = 0;
@@ -503,6 +507,7 @@ struct Model {
     bool ar_pcn4 = false;
     bool dedup_q = false;
     bool qkv_multi = false;
+    bool idx_short = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
      * which changes a byte of the output. Unset or 0, the program is the stock one.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
@@ -1747,6 +1752,13 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                                : std::initializer_list<rad_buf>{ m.score },
                           { m.sel });
             if (!L.i_topk) return RAD_E_INVAL;
+            if (m.idx_short && c.idim == 128 && r <= 16 && rad_op_declared(b, "ds41_index_short_sel")) {
+                std::vector<RadParam> sp = { RAD_RANGE("M", 1, T), RAD_INT("dim", c.idim), RAD_INT("ratio", r),
+                                             RAD_INT("width", width), RAD_INT("topk", c.itopk),
+                                             RAD_STR("dtype", "bf16") };
+                if (ikf) sp.push_back(RAD_STR("key_format", ikf));
+                L.i_short = op(b, "ds41_index_short_sel", sp, {}, {}, { m.sel });
+            }
         }
 
         /* ---- the sparse attention and the output projection */
@@ -2654,6 +2666,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN4")) m.ar_pcn4 = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
+    if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT")) m.idx_short = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
@@ -3324,6 +3337,18 @@ static void step(RadCtx* x, const RadBatch* batch) {
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
+        /* The short selection only where the full path keeps every reachable position: the live
+         * width (keyed through max_ctx_len and max_q_len, as i_score's) within topk and, under a
+         * candidate layer, within its kept blocks. Layers at the candidate's ratio decide alike,
+         * so none reads a keep mask the candidate layer skipped. */
+        bool i_short = false;
+        if (L.i_short && r > 0) {
+            const int64_t live = std::min<int64_t>(
+                g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
+            i_short = live <= c.itopk &&
+                      (c.cand < 0 || c.cand_block <= 0 ||
+                       (live + c.cand_block - 1) / c.cand_block <= c.cand_blocks);
+        }
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
@@ -3433,7 +3458,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             };
             const auto q_an = [&] { RAD_ISSUE_N(x, L.q_an, T, brows(m.qr, T), RAD_W(L.q_norm), brows(m.qrn, T)); };
             const auto q_b = [&] {
-                const bool rq = L.i_score && same_q(L.i_q, L.iq_w, L.wq_b);
+                const bool rq = L.i_score && !i_short && same_q(L.i_q, L.iq_w, L.wq_b);
                 lin_issue(x, m, L.q_b, T, brows(m.qrn, T), L.wq_b, brows(m.q, T), rq);
             };
             const auto q_rope = [&] { RAD_ISSUE_N(x, L.q_rope, T, brows(m.q, T), brows(cs, g.max_ctx), pos); };
@@ -3531,25 +3556,31 @@ static void step(RadCtx* x, const RadBatch* batch) {
                                 praw2(tb->state_index, RAD_I32, S, tpitch));
             };
             const auto i_q = [&] {
-                if (L.i_score) lin_issue(x, m, L.i_q, T, brows(m.qrn, T), L.iq_w, brows(m.iq, T));
+                if (L.i_score && !i_short) lin_issue(x, m, L.i_q, T, brows(m.qrn, T), L.iq_w, brows(m.iq, T));
             };
             const auto i_rope = [&] {
-                if (!L.i_score) return;
+                if (!L.i_score || i_short) return;
                 if (L.i_f)
                     RAD_ISSUE_N(x, L.i_f, T, brows(m.iq, T), brows(m.cs_b, g.max_ctx), pos);
                 else
                     RAD_ISSUE_N(x, L.i_rope, T, brows(m.iq, T), brows(m.cs_b, g.max_ctx), pos);
             };
             const auto i_qq = [&] {
-                if (L.i_score && L.i_qq) RAD_ISSUE_N(x, L.i_qq, T, brows(m.iq, T));
+                if (L.i_score && L.i_qq && !i_short) RAD_ISSUE_N(x, L.i_qq, T, brows(m.iq, T));
             };
             const auto i_w = [&] {
-                if (L.i_score) lin_issue(x, m, L.i_w, T, brows(m.xn, T), L.iproj, brows(m.iw, T));
+                if (L.i_score && !i_short) lin_issue(x, m, L.i_w, T, brows(m.xn, T), L.iproj, brows(m.iw, T));
             };
             const auto i_score = [&] {   /* the scores, the candidates and the selection */
                 if (!L.i_score) return;
                 const int src = c.src_of[(size_t)l];
                 const auto* ib = kv_batch(batch, m.index[r]);
+                if (i_short) {
+                    RAD_ISSUE_N(x, L.i_short, T, kv_cache(m.index[r], src),
+                                praw2(ib->block_table, RAD_I32, S, ib->block_table_pitch), pos, cu,
+                                brow_slice(m.sel, 0, T, c.itopk));
+                    return;
+                }
                 const int64_t live = std::min<int64_t>(
                     g.max_ctx / r + 1, ((int64_t)batch->max_ctx_len + batch->max_q_len) / r + 1);
                 const int64_t kw = keep_words(live, c.cand_block);

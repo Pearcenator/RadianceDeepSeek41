@@ -104,7 +104,6 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     CT* C, int M, int K, int N, int WV, int SK, int LDA, int LDC, Epi epi = Epi{}) {
   // C is not __restrict__: the bias form's residual may be C itself.
-  if (CHAIN) r4d_chain_wait_vec();
   extern __shared__ float red[];              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
   const int col_local = wave / SK, ksplit = wave % SK;
@@ -125,32 +124,72 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
   for (int i = 0; i < MT; i++)
     aoff[i] = rowGo((unsigned)LDA, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
 
-  // Unrolled so the k step is a load immediate (the 13-bit field of global_load_b64) and the base
-  // pointers advance once per KU steps; rolled, LLVM rebuilds a 64-bit address every step.
-  if (n0 < N) {
-    r4d_gu2 pw = (r4d_gu2)(const unsigned long long*)(W + woff);
-    r4d_gu2 pa[MT];
+  // When MT == 1 and ksteps == KU (e.g. QSA k-only N=128, K=2048, SK=16 on 8 CUs), preload the
+  // entire constant weight slice (8 fragments = 32 VGPRs) BEFORE r4d_chain_wait_vec() so cold
+  // weight fetches overlap the preceding chained kernel. Bit-identical accumulation order.
+  if constexpr (MT == 1 && CHAIN) {
+    if (ksteps == KU) {
+      v8bf wb[KU];
+      if (n0 < N) {
+        r4d_gu2 pw = (r4d_gu2)(const unsigned long long*)(W + woff);
 #pragma unroll
-    for (int i = 0; i < MT; i++) pa[i] = (r4d_gu2)(const unsigned long long*)(A + aoff[i]);
-    int s = 0;
-    for (; s + KU <= ksteps; s += KU) {
-#pragma unroll
-      for (int u = 0; u < KU; u++) {
-        const v8bf b = fragU(pw, u);
-#pragma unroll
-        for (int i = 0; i < MT; i++) acc[i] = mma(fragU(pa[i], u), b, acc[i]);
+        for (int u = 0; u < KU; u++) wb[u] = fragU(pw, u);
       }
-      pw += KU * 4;
+      r4d_chain_wait_vec();
+      if (n0 < N) {
+        r4d_gu2 pa = (r4d_gu2)(const unsigned long long*)(A + aoff[0]);
 #pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += KU * 4;
+        for (int u = 0; u < KU; u++) acc[0] = mma(fragU(pa, u), wb[u], acc[0]);
+      }
+    } else {
+      r4d_chain_wait_vec();
+      if (n0 < N) {
+        r4d_gu2 pw = (r4d_gu2)(const unsigned long long*)(W + woff);
+        r4d_gu2 pa = (r4d_gu2)(const unsigned long long*)(A + aoff[0]);
+        int s = 0;
+        for (; s + KU <= ksteps; s += KU) {
+#pragma unroll
+          for (int u = 0; u < KU; u++) acc[0] = mma(fragU(pa, u), fragU(pw, u), acc[0]);
+          pw += KU * 4;
+          pa += KU * 4;
+        }
+        for (; s < ksteps; s++) {
+          acc[0] = mma(fragU(pa, 0), fragU(pw, 0), acc[0]);
+          pw += 4;
+          pa += 4;
+        }
+      }
     }
-    for (; s < ksteps; s++) {
-      const v8bf b = fragU(pw, 0);
-      pw += 4;
+  } else {
+    if constexpr (CHAIN) r4d_chain_wait_vec();
+
+    // Unrolled so the k step is a load immediate (the 13-bit field of global_load_b64) and the base
+    // pointers advance once per KU steps; rolled, LLVM rebuilds a 64-bit address every step.
+    if (n0 < N) {
+      r4d_gu2 pw = (r4d_gu2)(const unsigned long long*)(W + woff);
+      r4d_gu2 pa[MT];
 #pragma unroll
-      for (int i = 0; i < MT; i++) {
-        acc[i] = mma(fragU(pa[i], 0), b, acc[i]);
-        pa[i] += 4;
+      for (int i = 0; i < MT; i++) pa[i] = (r4d_gu2)(const unsigned long long*)(A + aoff[i]);
+      int s = 0;
+      for (; s + KU <= ksteps; s += KU) {
+#pragma unroll
+        for (int u = 0; u < KU; u++) {
+          const v8bf b = fragU(pw, u);
+#pragma unroll
+          for (int i = 0; i < MT; i++) acc[i] = mma(fragU(pa[i], u), b, acc[i]);
+        }
+        pw += KU * 4;
+#pragma unroll
+        for (int i = 0; i < MT; i++) pa[i] += KU * 4;
+      }
+      for (; s < ksteps; s++) {
+        const v8bf b = fragU(pw, 0);
+        pw += 4;
+#pragma unroll
+        for (int i = 0; i < MT; i++) {
+          acc[i] = mma(fragU(pa[i], 0), b, acc[i]);
+          pa[i] += 4;
+        }
       }
     }
   }

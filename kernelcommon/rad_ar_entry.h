@@ -431,11 +431,10 @@ constexpr long kWakeBytes = 0;
 constexpr long kLocpackScaleDiv = 32;
 #endif
 
-/* The most a windowed instance's slot holds - ar_gates says which instances are windowed. Big
- * enough for a full decode step of a wide model in any dtype, small enough that the pool is
- * kilobytes rather than the largest message it may be asked to carry: at a 4096-token chunk the
- * difference on a 5120-wide residual is 40 MiB a slot. */
-constexpr long long kSlotCapBytes = 4LL << 20;
+/* The most a windowed instance's slot holds - ar_gates says which instances are windowed. 32 MiB
+ * fits 2048-token, 4096-token and 8192-token TP4 prefill pieces in a single launch so early
+ * link-gate release (RAD_LINK_ENDED) stays active across 2-lane pipelined prefill. */
+constexpr long long kSlotCapBytes = 32LL << 20;
 
 /* Build the world. `max_numel` is the largest message any launch on this instance carries.
  *
@@ -584,12 +583,12 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             fl = RAD_AR_FN(ar_host_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes);
             in->my_flags = fl;
         } else {
-            sc = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 1, handle, &hlen);
+            sc = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 1, nullptr, nullptr);
             in->my_scratch = sc;
-            fl = RAD_AR_FN(ar_ipc_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, handle, &hlen);
+            fl = RAD_AR_FN(ar_ipc_alloc)((flag_words + 2L * maxb) * 4 + kWakeBytes, 1, nullptr, nullptr);
             in->my_flags = fl;
         }
-        sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, handle, &hlen);
+        sq = RAD_AR_FN(ar_ipc_alloc)(kSeqWords(maxb) * 4, 0, nullptr, nullptr);
         in->my_seq = sq);
 
 #if RAD_AR_EXTENDED
@@ -601,7 +600,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     long stg = 0;
     if (host && world == 2) {
         RAD_AR_TRY("ar_ipc_alloc(stage)",
-            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, handle, &hlen);
+            stg = RAD_AR_FN(ar_ipc_alloc)((long)nslots * in->slot_bytes, 0, nullptr, nullptr);
             in->my_stage = stg);
     }
 
@@ -614,7 +613,7 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
     if (in->dtype != 2) {
         RAD_AR_TRY("ar_ipc_alloc(locpack)",
             lp = RAD_AR_FN(ar_ipc_alloc)(in->slot_bytes / 2 + in->slot_bytes / kLocpackScaleDiv + 4096, 0,
-                                  handle, &hlen);
+                                  nullptr, nullptr);
             in->locpack = lp);
     }
 
@@ -1631,7 +1630,11 @@ extern "C" int RAD_AR_FN(rad_ar_oneshot_4rank_exact)(const RadArgs* a, RadStream
                                        in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                        inp, out, n, in->dtype, in->rank,
                                        (long)(uintptr_t)s, c.nblocks, c.nthreads, c.drain, c.acq,
-                                       c.pub, early, early ? in->gate_ctr : 0L));
+                                       c.pub, early, early ? in->gate_ctr : 0L
+#if RAD_AR_EXTENDED
+                                       , ar_chain(a, n)
+#endif
+                                       ));
         if (early) return RAD_LINK_ENDED;
     }
     return RAD_OK;
@@ -1720,22 +1723,25 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         if (2 * (n * in->esize) / in->world > in->slot_bytes) return RAD_E_SCRATCH;
 #endif
         const bool lane = RAD_AR_FN(geti_or)(a, "overlap", 0) == 1;
+        const bool want_coded = lane || (!in->host && (long long)n * in->esize >= 262144LL);
 #if RAD_AR_EXTENDED
-        if (!weights && lane && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+        if (!weights && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #else
-        if (lane && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+        if (want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #endif
             RAD_AR_FN(ar_twoshot_coded_ok)(n, in->dtype, 4, in->slot16)) {
             const long gate = link_gate(a), early = (in->host || off + n < c.numel) ? 0L : gate;
+            const long nb_coded = lane ? 16L : c.nblocks;
+            const long nt_coded = 256L;
 #if RAD_AR_EXTENDED
-            traffic_twoshot(in, n, nullptr, kTrCoded, 122, 160);
+            traffic_twoshot(in, n, nullptr, kTrCoded, 121, 160);
 #endif
             RAD_AR_TRY("ar_twoshot_4rank_exact (coded)",
                 RAD_AR_FN(ar_twoshot_4rank_exact_coded)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
                                                  in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
                                                  in->my_scratch, in->my_flags, in->my_seq, in->slot16,
                                                  inp, out, n, in->rank, (long)(uintptr_t)s,
-                                                 4, 1024, c.drain, c.acq, c.pub, early,
+                                                 nb_coded, nt_coded, c.drain, c.acq, c.pub, early,
                                                  early ? in->gate_ctr : 0L, ar_chain(a, n)));
             if (early) return RAD_LINK_ENDED;
             continue;
@@ -2833,6 +2839,11 @@ extern "C" int RAD_AR_FN(rad_ar_gather_hc_write_4rank)(const RadArgs* a, RadStre
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     const long words16 = (long)(g.M * g.n * 2 / 16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+    if (!in->host && cfgv.nblocks <= 0 && cfgv.nthreads >= 64 &&
+        words16 <= (long)in->nb_cap * cfgv.nthreads) {
+        const int nb_reg = (int)((words16 + cfgv.nthreads - 1) / cfgv.nthreads);
+        if (nblocks < nb_reg) nblocks = nb_reg;
+    }
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     const long gate = link_gate(a), early = in->host ? 0L : gate;
 
@@ -2991,6 +3002,11 @@ extern "C" int RAD_AR_FN(rad_ar_hc_write_4rank)(const RadArgs* a, RadStream s) {
     RAD_AR_FN(cfg_ar)(a, &cfgv);
     const long words16 = (long)(w.M * w.n * 2 / 16);
     int nblocks = cfgv.nblocks > 0 ? cfgv.nblocks : nb_for(words16, in->nb_cap);
+    if (!in->host && cfgv.nblocks <= 0 && cfgv.nthreads >= 64 &&
+        words16 <= (long)in->nb_cap * cfgv.nthreads) {
+        const int nb_reg = (int)((words16 + cfgv.nthreads - 1) / cfgv.nthreads);
+        if (nblocks < nb_reg) nblocks = nb_reg;
+    }
     if (nblocks > in->max_blocks) nblocks = in->max_blocks;
     /* The two-rank fused write's release, at width: the reduce and the write behind the
      * handshake are local VRAM traffic, so the kernel ends the hold once the pushes land. */

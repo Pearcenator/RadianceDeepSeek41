@@ -1879,6 +1879,10 @@ static const RadConstraint cGemmNtQGatedIqr[] = {
     C_LE("M", 16), C_DIV("K", 256), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
 };
+static const RadConstraint cGemmNtQGatedI8[] = {
+    C_LE("M", 16), C_DIV("K", R4D_I8_GROUP), C_DIV("N", 256), C_EQ("group", R4D_I8_GROUP),
+    C_IN("dtype", "i8a8h"), C_IN("act", "silu"),
+};
 static const RadConstraint cGemmNtIqrTiled[] = {
     C_DIV("K", 256), C_DIV("N", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP),
     C_IN("dtype", "i8a8 i8a8h"),
@@ -4700,6 +4704,12 @@ ROW_DEV_NOTUNE("gemm_iqr_gated", "gemm_nt_q_gated", "gemm",
     "i8 A with an f32 scale per (row, 128 K), W an IQR form's codes (as gemm_iqr_nt_m64), and the QUANTISER's outputs: int8 codes of the rotated product, an f32 scale per (row, 128 columns) and an optional bf16 product. Byte-identical to gemm_iqr_nt_m64 followed by gated_had_quant_i8g",
     R4D_PRIO_ONLY, cGemmNtQGatedIqr, r4d_rad_gemm_iqr_gated, r4d_rad_gemm_iqr_gated_scratch, r4d_rad_layout_iqr, r4d_rad_relayout_iqr, nullptr, r4d_rad_unrelayout_iqr, r4d_fuse_gemm_nt_q_gated_iqr),
 
+ROW_DEV_NOTUNE("gemm_i8a8_gated", "gemm_nt_q_gated", "gemm",
+    "gemm_i8a8_nt_m16's K-parallel tile over an int8 gate_up weight with gated_had_quant_i8g in the epilogue: a block per 16-column tile of the gated output computing gate and up in parallel, writing silu(gate)*up into scratch, and the 8th arriving block rotating and quantising each 128-column group",
+    "M <= 16; K a multiple of 128; N a multiple of 256; group 128; act silu; plain int8 weight codes, gate rows then up rows",
+    "i8 A with f32 scale per (row, 128 K), i8 W with bf16 scale per (row, 128 K), and gated_had_quant_i8g's outputs: rotated int8 codes, f32 scales per (row, 128 columns), and optional bf16 product. Byte-identical to gemm_i8a8_nt_m16 followed by gated_had_quant_i8g",
+    R4D_PRIO_ONLY, cGemmNtQGatedI8, r4d_rad_gemm_i8a8_gated, r4d_rad_gemm_i8a8_gated_scratch, r4d_rad_layout_i8_block, r4d_rad_relayout_i8_block, nullptr, r4d_rad_unrelayout_i8_block, r4d_fuse_gemm_nt_q_gated_iqr),
+
 ROW_DEV_NOTUNE("gemm_iqr_tiled", "gemm_nt_q", "gemm",
     "the prefill GEMM over an IQR weight: the call decodes the weight's codes into the int8 fragment plane in its scratch, once, and runs gemm_i8a8_tiled (or its rb8 / rb32 fold on a tcq_rb trellis) over it",
     "any M; K a multiple of 256 and N of 128",
@@ -4999,6 +5009,18 @@ ROW_DEV_NOTUNE("gated_quant_fp8", "gated_quant_fp8", "quant",
     "n a multiple of 4; the gated operand is [M][2n], gate then up; no reduction across the row, so no barrier; group 128; strides in elements",
     "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
     R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_gated_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_gated_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8", "quant",
+    "asymmetrically clipped SwiGLU and the fp8 activation quantiser in one pass",
+    "positive finite limit; n a multiple of 4; the gated operand is [M][2n], gate then up; group 128; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 128 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
+
+ROW_DEV_NOTUNE("swiglu_clamped_quant_fp8_g32", "swiglu_clamped_quant_fp8", "quant",
+    "swiglu_clamped_quant_fp8 at MXFP's group: one E4M3 scale per 32 columns",
+    "positive finite limit; n a multiple of 32; the gated operand is [M][2n], gate then up; group 32; strides in elements; optional live row count",
+    "bf16 in, E4M3 out with an f32 scale per (row, 32 columns) and an optional bf16 out; the codes are taken over the BF16-ROUNDED product",
+    R4D_PRIO_ONLY, cQuantActFp8G32, r4d_rad_swiglu_clamped_quant_fp8, nullptr, nullptr, nullptr, r4d_shape_gated_quant_fp8, nullptr, r4d_fuse_swiglu_clamped_quant_fp8),
 
 /* The rotated E4M3 twin, used by rotated codebook down projections. */
 ROW_DEV_NOTUNE("gated_had_quant_fp8", "gated_had_quant_fp8", "quant",
@@ -5979,7 +6001,8 @@ extern "C" int rad_kernel_chain(int i) {
          * quantisers (the gated one for E4M3 codes too, which the w4 experts read) */
         "hc_write_bf16", "hc_read_bf16", "hc_write_read_bf16",
         "hc_read_e4m3", "hc_write_read_e4m3", "router_gemm_topk_scatter_bf16", "moe_gemm_iqr", "moe_gemm_iqr_mod4",
-        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "gemm_iqr_nt_m64", "gemm_iqr_gated", "gemm_i8a8_gated", "gated_had_quant_i8g", "gate_had_quant_i8g",
+        "swiglu_clamped_quant_fp8", "swiglu_clamped_quant_fp8_g32",
                 "gdn_conv_recurrent_update_k128_v128_bf16", "gdn_conv_recurrent_update_had_k128_v128_bf16",
         /* ...and their tree verify forms (TREE instances, the same launch shape) */
         "gdn_conv_recurrent_update_tree_k128_v128_bf16",
@@ -6073,6 +6096,7 @@ extern "C" int rad_kernel_chain(int i) {
         "attn_res_mix3_bf16", "attn_res_mix4_bf16",
         "vha_postmix_bf16", "vha_postmix_partial_bf16", "vha_postmix_finish_bf16",
         "logits_gemm_bf16_cols",
+        "mla_attn_paged_sink_bf16", "mla_attn_sel_sink_bf16",
 };
     for (const char* p : kChained)
         if (std::strcmp(k->name, p) == 0) return 2;

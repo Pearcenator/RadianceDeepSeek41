@@ -278,21 +278,9 @@ extern "C" int RAD_FUSE_FN(fuse_gated_quant_fp8)(const RadParam* p, int n_p, uin
 }
 #endif /* !RAD_FUSE_GEN_ONLY */
 
-#if RAD_FUSE_IS_R4D
-/* ==========================================================================================
- * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
- * (kernel: libr4d/r4d_glm.hip, router_sigmoid_scatter_kernel)
- *
- * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
- *           [6] expert_count  [7] gate?  [8] inverse?
- *
- * The sort runs over this rank's slice, so `moe_scatter`'s `n_expert` is the fused op's `n_local`;
- * with the inverse it is `moe_scatter_inv`. The fill steps in only with the gate.
- */
-#else
 /* ==========================================================================================
  * swiglu_clamped_quant_fp8 -- GLM's clipped SwiGLU and the fp8 quantiser in one pass.
- * (kernel: libhalo/halo_glm.hip, swiglu_clamped_quant_kernel)
+ * (kernels: libr4d/r4d_fused_quant.hip, libhalo/halo_glm.hip)
  *
  * Operands: [0] gate_up  [1] q  [2] scale  [3] out_bf16?
  *
@@ -304,7 +292,14 @@ extern "C" int RAD_FUSE_FN(fuse_swiglu_clamped_quant_fp8)(const RadParam* p, int
 
     if (!out) return RAD_E_INVAL;
     const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n");
+#if RAD_FUSE_IS_R4D
+    /* r4d also serves the `_g32` row: one scale per 32 columns, which quant_act_fp8_g32 takes. */
+    const int64_t grp = pi(p, n_p, "group", RAD_FUSE_SYM(I8_GROUP));
+    if (M <= 0 || n <= 0 || (grp != RAD_FUSE_SYM(I8_GROUP) && (grp != 32 || (n % 32))))
+        return RAD_E_UNSUPPORTED;
+#else
     if (!fp8_geometry_ok(p, n_p, M, n)) return RAD_E_UNSUPPORTED;
+#endif
     const int16_t mid = RAD_FUSE_HAS(present, 3) ? (int16_t)3 : RAD_FUSE_TMP(0);
 
     switch (step) {
@@ -323,6 +318,18 @@ extern "C" int RAD_FUSE_FN(fuse_swiglu_clamped_quant_fp8)(const RadParam* p, int
     }
 }
 
+#if RAD_FUSE_IS_R4D
+/* ==========================================================================================
+ * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
+ * (kernel: libr4d/r4d_glm.hip, router_sigmoid_scatter_kernel)
+ *
+ * Operands: [0] logits  [1] bias  [2] ids  [3] weights  [4] sorted_tok  [5] expert_offset
+ *           [6] expert_count  [7] gate?  [8] inverse?
+ *
+ * The sort runs over this rank's slice, so `moe_scatter`'s `n_expert` is the fused op's `n_local`;
+ * with the inverse it is `moe_scatter_inv`. The fill steps in only with the gate.
+ */
+#else
 /* ==========================================================================================
  * router_sigmoid_topk_scatter -- GLM's selection, the sort over its ids and the shared gate's fill.
  * (kernel: libhalo/halo_glm.hip, router_sigmoid_scatter_kernel)

@@ -8350,12 +8350,13 @@ static void moe_iqr_case(const Plugin& pl, const MoeIqrShape& sh) {
  * 64, which the packed map must leave to it). Some slots inside runs are dropped ones and the last
  * rows are the dropped tail. moe_iqr_case holds the run map's grid against the dense row; here the
  * packed map and the rule must give its bytes. */
-static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
+static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down, bool six_bit = false) {
     if (!sel("moe_gemm_iqr")) return;
     const int64_t E = 512, top_k = 10, Tr = Mtok * top_k, drop = 23;
     char nm[200];
-    std::snprintf(nm, sizeof nm, "moe_gemm_iqr prefill maps, %s, %lld tokens (%lld rows)",
-                  down ? "down 2560 x 384:256" : "gate_up 768:512 x 2560", (long long)Mtok, (long long)Tr);
+    std::snprintf(nm, sizeof nm, "moe_gemm_iqr prefill maps, %s%s, %lld tokens (%lld rows)",
+                  down ? "down 2560 x 384:256" : "gate_up 768:512 x 2560", six_bit ? " B=6" : "",
+                  (long long)Mtok, (long long)Tr);
     const RadKernelInfo* r = find(pl, "moe_gemm_iqr");
     typedef void (*PinFn)(int);
     const PinFn pin = (PinFn)dlsym_plugin(pl.h, "r4d_moe_iqr_pin_map_tiles");
@@ -8424,7 +8425,7 @@ static void moe_iqr_pack_case(const Plugin& pl, int64_t Mtok, bool down) {
             Planes pp;
             rad_enc_clear(&pp.enc);
             rad_enc_copy_str(pp.enc.scheme, "trellis");
-            rad_enc_add_plane(&pp.enc, "codes", RAD_U4, 1, 1);
+            rad_enc_add_plane(&pp.enc, "codes", six_bit ? RAD_U6 : RAD_U4, 1, 1);
             rad_enc_add_plane(&pp.enc, "scale", RAD_F32, 1, 0);
             const int t = rad_enc_add_table(&pp.enc, "trellis", RAD_I8, (int64_t)1 << 16, 1);
             pp.enc.plane[t].block[0] = run;
@@ -39878,6 +39879,7 @@ static void device_phase(const Plugin& pl) {
             for (const MoeIqrShape& sh : st_moe_iqr_base_shapes()) moe_iqr_case(pl, sh);
             /* a large prefill pass: the packed map's bytes against the run map's */
             moe_iqr_pack_case(pl, 2048, false);
+            moe_iqr_pack_case(pl, 2048, false, true);
             moe_iqr_pack_case(pl, 4096, false);
             moe_iqr_pack_case(pl, 8192, false);
             moe_iqr_pack_case(pl, 3277, true);

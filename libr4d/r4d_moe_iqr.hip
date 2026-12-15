@@ -572,23 +572,20 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
                 b[ks][1] = (int)v.y;
             }
         };
-        /* For packed prefill (XO: NT > 4), omit the 16-VGPR bn[8] prefetch buffer and issue
-         * bq[0] just before rows_mad + frag (~250 cycles of pure VALU/LDS hide L2 latency),
-         * freeing 16 VGPRs so 3..6-bit NT=8/12 run spill-free. */
+        /* Prefetch the next unit's weight and, for the small forms, its first activation tile.
+         * The packed form reuses bq[0] after the eight tiles retire instead of keeping another
+         * activation tile live during the eight WMMA accumulations. */
         typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
         i2v bq[2][8];
         [[maybe_unused]] i2v bn[XO ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
-        if constexpr (!XO) {
-            if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
-        }
+        if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
             if (kb + KW < c.nkb) {
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
                 if constexpr (!XO) bload(0u, kb + KW, bn, xsv_n);
             }
-            if constexpr (XO) bload(0u, kb, bq[0], xsv_q[0]);
             uint32_t w[16];
             D::rows_mad(cur, mad_A, mad_Bc, w);
             Stage8 a8[2];
@@ -621,7 +618,9 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
                 nflush = 0;
             }
             cur = nxt;
-            if constexpr (!XO) {
+            if constexpr (XO) {
+                if (kb + KW < c.nkb) bload(0u, kb + KW, bq[0], xsv_q[0]);
+            } else {
 #pragma unroll
                 for (uint32_t ks = 0; ks < 8; ++ks) bq[0][ks] = bn[ks];
                 xsv_q[0] = xsv_n;

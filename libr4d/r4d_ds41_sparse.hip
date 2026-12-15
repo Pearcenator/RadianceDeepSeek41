@@ -318,6 +318,10 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
                     d1 = __builtin_fmaf(bf16w_hi(w1), k[2 * i + 1], d1);
                     d2 = __builtin_fmaf(bf16w_hi(w2), k[2 * i + 1], d2);
                     d3 = __builtin_fmaf(bf16w_hi(w3), k[2 * i + 1], d3);
+                    /* Keep only one group of eight query words per head live in SGPRs at a time.
+                     * The compiler fence emits no instruction and leaves the FMA order intact. */
+                    if ((i & 7) == 7)
+                        asm volatile("" : "+v"(d0), "+v"(d1), "+v"(d2), "+v"(d3) : : "memory");
                 }
                 const float dd[4] = { d0, d1, d2, d3 };
 #pragma unroll
@@ -1563,10 +1567,8 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
             ds_v8f sp = (ds_v8f)(0.0f);
 #pragma unroll
             for (int i = 0; i < 8; ++i) sp = ds_wmma(kn[i], qf[i], sp);
-            if (t + 1 < nkt) {
-                if constexpr (LF8) {
-                    ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win);
-                } else {
+            if constexpr (!LF8) {
+                if (t + 1 < nkt) {
                     const uint16_t* pk = kp[(t + 1) * 16 + kq] + c0 + 64 * hf;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) kn[i] = *(const uint4*)(pk + 8 * i);
@@ -1624,12 +1626,24 @@ __global__ __launch_bounds__(128) void ds41_attn_sparse_sink_wm_kernel(DsAttnArg
                 }
             }
             const uint4 ph = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            if constexpr (LF8) {
+                /* Retire four transposed key fragments before prefetching the next tile. Each
+                 * output fragment still accumulates the high and then the low probability. */
 #pragma unroll
-            for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
-            if constexpr (LO) {
-                const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+                for (int j = 0; j < 8; ++j) {
+                    o[j] = ds_wmma(kt[j], ph, o[j]);
+                    if constexpr (LO) o[j] = ds_wmma(kt[j], make_uint4(lw[0], lw[1], lw[2], lw[3]), o[j]);
+                    if (j == 3 && t + 1 < nkt)
+                        ds_dual_ld8(kr, ks, kp[(t + 1) * 16 + kq], (c0 + 64 * hf) / 8, (t + 1) * 16 + kq >= a.win);
+                }
+            } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
+                for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], ph, o[j]);
+                if constexpr (LO) {
+                    const uint4 pl = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) o[j] = ds_wmma(kt[j], pl, o[j]);
+                }
             }
         }
         /* ---- den over both key halves, the sink, one rounding: lane L holds head L%16 at

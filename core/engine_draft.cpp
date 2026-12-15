@@ -1227,6 +1227,14 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
     /* --draft-depth adaptive on a block drafter (DFlash2): truncate each row's verified draft
      * count from the running draft-head confidence product before issue_ahead launches verify. */
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
+        /* min >= max: every row's cut is max whatever the states say, so issue the verify
+         * straight behind the drafter instead of waiting on the host for it. */
+        if (const int k = draft_depth_block_cut_fixed(
+                std::min(std::max(depth_cfg_.min, 1), steps),
+                std::min(depth_cfg_.max > 0 ? depth_cfg_.max : steps, steps))) {
+            for (int i = 0; i < n; ++i) depth_of_[(size_t)i] = k;
+            return RAD_OK;
+        }
         RAD_TRY(rad_event_record(depth_ev_[0], r0.ctx.stream()));
         const auto t_spin = std::chrono::steady_clock::now();
         while (!stopping_.load(std::memory_order_relaxed)) {

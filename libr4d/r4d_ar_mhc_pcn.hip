@@ -240,6 +240,9 @@ __device__ __forceinline__ void post_seq_take_nbt(unsigned int* __restrict__ ctr
     if (tid == pt) s_slot = (atomicAdd(&par[b], 1u) + 1u) & 1u;
     for (unsigned int j = b + (tid + 1u) * nb; j < nbw; j += nt * nb) atomicAdd(&par[j], 1u);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
@@ -864,7 +867,51 @@ __device__ __forceinline__ void post_store_word8(const int4 xv, const uint16_t* 
     }
 }
 
-template <int HCM, uint32_t THR>
+// At eight streams keep only one destination column of gates live at a time.
+template <bool ALIGNED>
+__device__ __forceinline__ void post_store_word8_streamed(
+    int4 xv, const uint16_t* __restrict__ hr, uint16_t* __restrict__ out, uint32_t n, int hc,
+    const float* __restrict__ pk, const float* __restrict__ cb, int k) {
+    union Word { int4 v; uint16_t u[8]; } x, h[8];
+    x.v = xv;
+    const int wpr = (int)(n >> 3);
+    const size_t i0 = (size_t)k * 8;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        if (j >= hc) continue;
+        if constexpr (ALIGNED) h[j].v = ((const int4*)hr)[(size_t)j * wpr + k];
+        else {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) h[j].u[c] = hr[(size_t)j * n + i0 + c];
+        }
+    }
+    const int nd = hc < 8 ? hc : 8;
+#pragma unroll 1
+    for (int d = 0; d < nd; ++d) {
+        const float p = pk[d];
+        float g[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < hc) g[j] = cb[j * hc + d];
+        Word y;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            float u = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < hc) u += g[j] * bf16_to_f32(h[j].u[c]);
+            u += p * bf16_to_f32(x.u[c]);
+            y.u[c] = f32_to_bf16(u);
+        }
+        if constexpr (ALIGNED) ((int4*)out)[(size_t)d * wpr + k] = y.v;
+        else {
+#pragma unroll
+            for (int c = 0; c < 8; ++c) out[(size_t)d * n + i0 + c] = y.u[c];
+        }
+    }
+}
+
+template <int HCM, uint32_t THR, bool STREAM = false>
 __device__ __forceinline__ void post_epilogue_wait_and_write(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ h, long hp,
     const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
@@ -884,14 +931,23 @@ __device__ __forceinline__ void post_epilogue_wait_and_write(
 
     const int wpr = (int)(n >> 3);
     for (int row = b - nbt; row < M; row += ep) {
-        float pk[HCM], cb[HCM][HCM];
-        post_load_gates<HCM>(post + (long)row * ptp, comb + (long)row * cbp, hc, pk, cb);
+        const float* const po = post + (long)row * ptp;
+        const float* const co = comb + (long)row * cbp;
         const uint16_t* const hr = h + (long)row * hp;
         uint16_t* const orow = out + (long)row * op;
         const bool aligned16 = (((uintptr_t)hr | (uintptr_t)orow) & 15u) == 0;
         const int4* const xr4 = (const int4*)(x + (size_t)row * n);
-        for (int k = tid; k < wpr; k += (int)THR)
-            post_store_word8<HCM>(xr4[k], hr, orow, n, hc, pk, cb, k, aligned16);
+        if constexpr (STREAM && HCM == 8) {
+            for (int k = tid; k < wpr; k += (int)THR) {
+                if (aligned16) post_store_word8_streamed<true>(xr4[k], hr, orow, n, hc, po, co, k);
+                else post_store_word8_streamed<false>(xr4[k], hr, orow, n, hc, po, co, k);
+            }
+        } else {
+            float pk[HCM], cb[HCM][HCM];
+            post_load_gates<HCM>(po, co, hc, pk, cb);
+            for (int k = tid; k < wpr; k += (int)THR)
+                post_store_word8<HCM>(xr4[k], hr, orow, n, hc, pk, cb, k, aligned16);
+        }
     }
     __syncthreads();
     if (tid == 0) {
@@ -1043,7 +1099,7 @@ __device__ __forceinline__ void ar_mhc_post_tail_exact_body(
             __hip_atomic_fetch_add(&tail[0], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
         }
     } else {
-        post_epilogue_wait_and_write<HCM, THR>(
+        post_epilogue_wait_and_write<HCM, THR, true>(
             x, h, hp, post, ptp, comb, cbp, out, op, tail, M, n, hc, nbt);
     }
 }

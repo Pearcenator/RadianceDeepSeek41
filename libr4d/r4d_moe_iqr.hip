@@ -572,19 +572,19 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
                 b[ks][1] = (int)v.y;
             }
         };
-        /* Prefetch the next unit's weight and, for the small forms, its first activation tile.
-         * The packed form reuses bq[0] after the eight tiles retire instead of keeping another
-         * activation tile live during the eight WMMA accumulations. */
+        /* Keep an early weight prefetch. The packed map and wide L16 code needs the
+         * next activation tile only after the current WMMA accumulations retire. */
+        constexpr bool LateActivation = XO || (MAP && NT == 4u && F::L == 16u && F::B >= 4u);
         typename D::Raw cur = D::fetch(c, rt, kph, lane, kph < c.nkb), nxt;
         i2v bq[2][8];
-        [[maybe_unused]] i2v bn[XO ? 1 : 8];
+        [[maybe_unused]] i2v bn[LateActivation ? 1 : 8];
         float xsv_q[2];
         [[maybe_unused]] float xsv_n = 0.0f;
         if (kph < c.nkb) bload(0u, kph, bq[0], xsv_q[0]);
         for (uint32_t kb = kph; kb < c.nkb; kb += KW) {
             if (kb + KW < c.nkb) {
                 nxt = D::fetch(c, rt, kb + KW, lane, true);
-                if constexpr (!XO) bload(0u, kb + KW, bn, xsv_n);
+                if constexpr (!LateActivation) bload(0u, kb + KW, bn, xsv_n);
             }
             uint32_t w[16];
             D::rows_mad(cur, mad_A, mad_Bc, w);
@@ -618,7 +618,7 @@ __device__ __forceinline__ void moe_iqr_body(R4D_MOEIQR_PARAMS) {
                 nflush = 0;
             }
             cur = nxt;
-            if constexpr (XO) {
+            if constexpr (LateActivation) {
                 if (kb + KW < c.nkb) bload(0u, kb + KW, bq[0], xsv_q[0]);
             } else {
 #pragma unroll

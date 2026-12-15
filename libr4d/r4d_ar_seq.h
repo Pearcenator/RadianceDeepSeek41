@@ -224,7 +224,8 @@ __device__ __forceinline__ void r4d_archk_wait(unsigned int* my_flags, unsigned 
 
 // A barrier that orders LDS only.
 __device__ __forceinline__ void r4d_lds_barrier() {
-  // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS stores land before barrier.
+  // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS
+  // stores land before the workgroup barrier.
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
 #if defined(__GFX12__)
   asm volatile("s_wait_dscnt 0" ::: "memory");

@@ -1075,6 +1075,21 @@ __device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
     const int lane = threadIdx.x & 31;
     const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
+    if constexpr (HC == 8) {
+        // A lane only consumes its own reduced columns. Keep their chunk sums in order.
+        float d[Q] = {};
+        for (int c = 0; c < chunks; ++c) {
+            float acc[MIX + 1][1];
+            mix_chunk<HC, 1>(h, hp, fn, fp, o.width, row, 1, c, lane, acc);
+#pragma unroll
+            for (int j = 0; j <= MIX; ++j) {
+                const float s = r4d_wave_sum(acc[j][0]);
+                if (lane == (j & 31)) d[j / 32] += s;
+            }
+        }
+        mix_finish<HC>(d, lane, row, o, mix_pre<HC>(lane, o));
+        return;
+    }
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     float tot[MIX + 1];
 #pragma unroll

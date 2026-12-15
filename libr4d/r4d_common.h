@@ -282,7 +282,8 @@ __device__ __forceinline__ void sched_barrier() { __builtin_amdgcn_sched_barrier
 // __syncthreads() is a workgroup-scope acquire-release fence over all address spaces, so on gfx12
 // it emits `global_inv scope:SCOPE_SE` on both sides, discarding the L0/L1 lines the next tile's
 // KV loads would hit. These barriers only order LDS traffic, so the fence is scoped to the local
-// address space and the invalidate disappears.
+// address space and the invalidate disappears. Wait explicitly for LDS on gfx12 because LLVM
+// can omit the DS wait for a local-only release fence.
 __device__ __forceinline__ void lds_barrier() {
 #if defined(__HIP_DEVICE_COMPILE__)
     // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS stores land before barrier.

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -84,7 +85,9 @@ struct TokenScoreMeta {
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
     int  kiter;   /* key tiles a block */
+    int  _pad;
 };
+static_assert(offsetof(TokenScoreMeta, _pad) == 140 && sizeof(TokenScoreMeta) == 144);
 
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __restrict__ cu,
                                                             int32_t* __restrict__ out,
@@ -455,10 +458,14 @@ struct MlaSparseMeta {
     void*           scratch;
     uint16_t*       out;
     int  rows, heads, bs, max_sel, splits;
+    int  _pad0;
     long max_slots;
     long q_r, q_h, qr_r, qr_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s, sk_s;
     float scale;
+    int  _pad1;
 };
+static_assert(offsetof(MlaSparseMeta, _pad0) == 84 && offsetof(MlaSparseMeta, max_slots) == 88 &&
+              offsetof(MlaSparseMeta, _pad1) == 196 && sizeof(MlaSparseMeta) == 200);
 
 __device__ __forceinline__ void mla_load16(const uint16_t* p, float out[16]) {
     if (((uintptr_t)p & 15u) == 0u) {
@@ -797,7 +804,7 @@ extern "C" int r4d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
         (long)gate.stride[0], (long)gate.stride[1], (long)cache.stride[0], (long)cache.stride[2],
         (long)bt.stride[0], (long)bt.stride[1], (long)cu.stride[0], (long)pos.stride[0],
         (long)out.stride[0], (int)rows, (int)out.shape[1], (int)bt.shape[0], (int)cache.shape[0],
-        (int)bs, (int)win, (int)row0, norm, 1
+        (int)bs, (int)win, (int)row0, norm, 1, 0
     };
     /* A prefill chunk: 16 tiles a block, so the row's queries are staged once a 512 keys. */
     if (rows >= 64) m.kiter = 16;

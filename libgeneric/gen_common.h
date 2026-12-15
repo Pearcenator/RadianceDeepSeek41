@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "rad_abi.h"
+#include "rad_kernarg_padding.h"
 #include "rad_plugin.h"
 
 using gen_u16 = uint16_t;
@@ -439,6 +440,15 @@ inline int gen_emit(RadStream stream, void (*kernel)(P...), dim3 grid, dim3 bloc
     std::tuple<P...> vals(static_cast<P>(args)...);
     void* params[sizeof...(P) + 1];
     std::apply([&](P&... v) {
+#if __has_builtin(__builtin_clear_padding)
+        const auto clear = [](auto& arg) {
+            if constexpr (!rad_kernarg::byte_complete<std::remove_reference_t<decltype(arg)>>)
+                __builtin_clear_padding(&arg);
+        };
+        (clear(v), ...);
+#else
+        (rad_kernarg::clear_padding(v), ...);
+#endif
         int i = 0;
         ((params[i++] = (void*)&v), ...);
     }, vals);

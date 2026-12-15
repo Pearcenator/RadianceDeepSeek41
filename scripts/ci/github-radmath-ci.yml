@@ -1,0 +1,78 @@
+name: radisa + CPU CTests CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isa:
+    name: GFX1201 ISA and scalar-chain gates
+    runs-on: ubuntu-latest
+    container: rocm/dev-ubuntu-24.04@sha256:86e11093b4a7ec2a79b1b6701d10e840a6994f21c7e05929b51eb9be361c683a
+    env:
+      RADISA_ALLOW_SPILL_KERNELS: ar_mhc_post_4rank_tail_kernelILi8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: radiance
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Code000-211/radiance-rdna4-isa-suite
+          ref: ec779d8be2de824c02de11ace9d5f57bef1b85b9
+          path: radiance-rdna4-isa-suite
+          persist-credentials: false
+      - name: Run ISA and chain gates
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq python3 git
+          git config --global --add safe.directory "$PWD/radiance"
+          bash radiance/scripts/ci/run_radmath_ci.sh --stage 2 \
+            --radiance-dir "$PWD/radiance" --suite-dir "$PWD/radiance-rdna4-isa-suite" \
+            --base-ref acd90986892f8c6da16342989a24fc4850191d2a --out-dir "$RUNNER_TEMP/ds41-isa"
+      - name: Show ISA summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/ds41-isa/stage2_summary.md" ]]; then
+            head -c 750000 "$RUNNER_TEMP/ds41-isa/stage2_summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radisa-stage2
+          path: |
+            ${{ runner.temp }}/ds41-isa/stage2_summary.md
+            ${{ runner.temp }}/ds41-isa/radisa_pr_report.md
+
+  cpu:
+    name: DeepSeek graph, schema and core tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build pkg-config
+      - name: Configure, build and test
+        run: bash scripts/ci/run_radmath_ci.sh --stage 3 --out-dir "$RUNNER_TEMP/ds41-cpu"
+      - name: Show CPU test summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/ds41-cpu/stage3_summary.md" ]]; then
+            cat "$RUNNER_TEMP/ds41-cpu/stage3_summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radmath-stage3
+          path: ${{ runner.temp }}/ds41-cpu/stage3_ctest.log

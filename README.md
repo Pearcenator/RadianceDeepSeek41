@@ -1,4 +1,22 @@
-# radiance
+# Radiance DeepSeek V4.1 Flash
+
+This branch packages the DeepSeek-V4.1-Flash-1214 RDNA4 engine patch with example configs. The `upstream-pr/ds41-tp4-superopt` branch is engine-only for a single contribution to [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance). Packaging and GitHub CI stay here.
+
+| Radeon AI PRO R9700 cards | Installed RAM presets |
+|---|---|
+| 1 (TP1) | [64 GiB](configs/ds41-tp1-64gib.yaml) · [128 GiB](configs/ds41-tp1-128gib.yaml) · [192 GiB](configs/ds41-tp1-192gib.yaml) |
+| 2 (TP2) | [64 GiB](configs/ds41-tp2-64gib.yaml) · [128 GiB](configs/ds41-tp2-128gib.yaml) · [192 GiB](configs/ds41-tp2-192gib.yaml) |
+| 4 (TP4) | [96 GiB](configs/ds41-tp4-96gib.yaml) · [128 GiB](configs/ds41-tp4-128gib.yaml) · [256 GiB](configs/ds41-tp4-256gib.yaml) |
+
+Use the [RDNA4 setup guide](DEEPSEEK41_RDNA4.md) and [model download](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD). The low-RAM configs are parser-checked starting points, not benchmarked fit claims.
+
+Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, one pass): 101.6 tok/s single-request decode (weighted task mix), 137 ms time to first token, and 3,272 tok/s prefill on a 47,100-token prompt. The test config matches the [256 GiB preset](configs/ds41-tp4-256gib.yaml) except that it also loads a locally measured expert-usage profile (`expert-profile`) and sets sampling defaults.
+
+### Known issues
+
+- The strict RDNA4 ISA audit (`radisa`, zero-spill policy) reports 125 findings, all in foundation kernels: `r4d_gemm_iqr.hip` (65 small scratch spills of 8 to 476 bytes, plus 2 `MISSING_ALU_WAIT`), `r4d_hc_bf16.hip` (36 `CHAIN_MISSING_DCACHE_INV`), `r4d_gemm_i8a8.hip` (10 spills), `r4d_mla_sink.hip` (9 spills) and `r4d_gemm_bf16_nt_m64.hip` (3 `CHAIN_MISSING_DCACHE_INV`). The server runs and the CPU math tests pass, but these must be fixed before the engine branch goes upstream as a Radiance PR.
+
+## Upstream Radiance overview
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 

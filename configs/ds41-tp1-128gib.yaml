@@ -1,0 +1,27 @@
+# 1 x 32 GiB Radeon AI PRO R9700; 128 GiB installed host RAM.
+# Starting template, not a fit guarantee. Edit model path before starting.
+# See DEEPSEEK41_RDNA4.md for NVMe, pinning and smoke-test notes.
+server:
+  host: 127.0.0.1
+  port: 11438
+  kernels: libr4d,spechub,libavx,libgeneric,libref
+memory:
+  gpu-memory-mib: 32256
+  host-mib: 108544
+models:
+  deepseek-v4.1-flash:
+    model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    preload: true
+    tp: 1
+    tp-wire: exact
+    placement: expert_tiered
+    embedding-placement: ram
+    ngram-placement: disk
+    host-pool-mib: 73728
+    weights-disk-tier: true
+    max-model-len: 16384
+    max-num-seqs: 1
+    max-num-batched-tokens: 512
+    kv-cache-dtype: fp8
+    prefix-cache-mib: 256
+    num-speculative-tokens: 0

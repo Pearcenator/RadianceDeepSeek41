@@ -2957,6 +2957,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The drafter after everything the trunk step issues (llama_fp8's rule: declaration order is
      * liveness, and its passes run behind the step). */
     if (m.dsp.on) DS_TRY(dsp_declare(b, m, ctx));
+    /* One line for each opted-in graph flag, so a run shows which layers took the form. */
+    if (m.idx_short || m.fuse_conn) {
+        int ish = 0, cq = 0, pq = 0, aq = 0, dq = 0;
+        for (const auto& L : m.layers) {
+            ish += L.i_short != 0;
+            cq += L.cn_aq != 0;
+            pq += L.pcn_aq != 0;
+            aq += L.ar_pcn_aq != 0;
+        }
+        for (const auto& L : m.dsp.st) dq += (L.cn_aq || L.pcn_aq || L.ar_pcn_aq);
+        fprintf(stderr,
+                "radiance: deepseek41: rows %lld: index_short %d of %zu layers; fuse_conn cn %d pcn %d "
+                "ar_pcn %d, draft stages %d of %zu\n",
+                (long long)T, ish, m.layers.size(), cq, pq, aq, dq, m.dsp.st.size());
+    }
     /* The vision tower last: its blocks are separate movement units after every language layer. */
     DS_TRY(m.vis.declare(b, meta, ctx, nm, c.n_embd, (int)c.n_layer));
     rad_note(b, "DeepSeek-V4.1: %lld layers, hc %lld, window %lld, %zu kv sources, %zu index "

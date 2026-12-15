@@ -1488,16 +1488,20 @@ int main(int argc, char** argv) {
         return ww;
     };
     /* Whether container R holds `ww` as entry `e` with the planes this run would write: the same
-     * encoding, quantiser, options and shape, and for an expert the same place in its layer. */
-    auto held_same = [](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww) {
-        const bool expert = ww.expert >= 0 || e.expert >= 0;
+     * encoding, quantiser, options and shape; `held_same` also requires the same place in its
+     * layer for an --in-place keep (`add_existing`), whereas a fresh container write (`add_weight`)
+     * places each expert at `ww`'s new stride-table coordinates and copies `e`'s planes into them. */
+    auto held_planes = [](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww) {
         bool same = rad_enc_equal(&R.encoding(e), &ww.enc) && ww.quantizer == R.str(e.quantizer) &&
-                    ww.options == R.str(e.options) && e.rank == ww.rank &&
-                    (!expert || (e.layer == ww.layer && e.expert == ww.expert &&
-                                 e.slot == ww.slot));
+                    ww.options == R.str(e.options) && e.rank == ww.rank;
         for (uint32_t i = 0; same && i < RAD_MAX_RANK; ++i)
             if (e.shape[i] != ww.shape[i]) same = false;
         return same;
+    };
+    auto held_same = [&](const RadFile& R, const RadFileEntry& e, const RadWriter::Weight& ww) {
+        const bool expert = ww.expert >= 0 || e.expert >= 0;
+        return held_planes(R, e, ww) &&
+               (!expert || (e.layer == ww.layer && e.expert == ww.expert && e.slot == ww.slot));
     };
     auto replace_names = [&](const std::string& name) {
         for (const std::string& g : replace)
@@ -1549,6 +1553,7 @@ int main(int argc, char** argv) {
             /* The movement group is the declaration's either way (add_weight and add_existing
              * record ww's), so a plugin that regroups a weight still reuses its planes; only an
              * expert's layer, index and slot say where its planes sit in a stride table. */
+            const bool same_planes = held_planes(reuse, *re, ww);
             const bool same = held_same(reuse, *re, ww);
             if (in_place) {
                 /* --replace: the weight is written again past the end and the old planes are
@@ -1572,7 +1577,7 @@ int main(int argc, char** argv) {
                 }
                 /* An unchanged expert of a layer that is written again goes with it: the same
                  * planes, copied past the end (the job below reads them from the container). */
-                const bool moved = same && ww.expert >= 0 && moved_layers.count(ww.layer) != 0;
+                const bool moved = same_planes && ww.expert >= 0 && moved_layers.count(ww.layer) != 0;
                 if (same && !moved) {
                     if (w.add_existing(ww, reuse, *re) < 0) { w.abort(); return 1; }
                     reused_inplace += (int64_t)re->bytes;
@@ -1583,14 +1588,14 @@ int main(int argc, char** argv) {
                 else ++n_replaced;
                 replaced_dead += (int64_t)re->bytes;
             }
-            re = same ? re : nullptr;
+            re = same_planes ? re : nullptr;
         }
         RadFile* rf = re ? &reuse : nullptr;
         for (size_t x = 0; !re && !reads_changed && x < reuse_extra.size(); ++x) {
             RadFile& R = reuse_extra[x];
             const RadFileEntry* e = R.find(ww.name);
             if (!e) continue;
-            if (held_same(R, *e, ww)) {
+            if (held_planes(R, *e, ww)) {
                 re = e;
                 rf = &R;
                 if (in_place) { ++n_from_other; other_bytes += (int64_t)e->bytes; }

@@ -839,8 +839,8 @@ constexpr uint32_t kOneWaveMinRows = 20;
 #define R4D_MOEIQR_FORMS(X)                                                                       \
     X(2, 15) X(2, 16) X(3, 16) X(4, 16) X(5, 16) X(6, 16)
 
-/* The forms the packed map's grid is built for: all 3- to 6-bit 2^16-state computed-trellis
- * forms (Hy4-flash 3-bit, Qwen3.8-Flash-Next 4-bit, Qwen4-35B-A3B 5/6-bit IQ5R/IQ6R, ERNIE 3..6-bit). */
+/* The forms the packed map's grid is built for: all 2- to 6-bit 2^15 / 2^16-state computed-trellis
+ * forms (DeepSeek-V4.1-Flash u2 tcq=15/16, Hy4-flash u3, Qwen3.8-Flash-Next u4, Qwen4-35B u5/u6). */
 constexpr bool pack_map_form(uint32_t bits, uint32_t L) {
     return (L == 15u || L == 16u) && bits >= 2u && bits <= 6u;
 }

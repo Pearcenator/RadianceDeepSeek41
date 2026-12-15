@@ -747,3 +747,207 @@ TEST(ds41_fused_window_key_op_is_issued_right_behind_q_b_so_it_runs_under_that_g
         CHECK(seen > 0);
     }
 }
+
+/* Multi-rate IQR-V4 trellis experts (u2/u3/u4 scrambled out of order) with GlmRouter (including
+ * image-span correction_vl), i8a8h dense/shared/Engram projections (K > D), and native MXFP4
+ * DSpark drafter experts (a_group 32, ue8m0 activation quantiser) declare, pass shape_probe, and
+ * step cleanly at TP1 and TP4. */
+TEST(ds41_multirate_iqr_v4_tp4_and_mxfp4_dspark_declare_and_step_cleanly) {
+    auto enc_trellis = [](uint32_t cdt, int64_t rows) {
+        RadEncoding e{};
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "trellis");
+        rad_enc_add_plane(&e, "codes", cdt, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+        const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << (cdt == RAD_U2 ? 15 : 16), 1);
+        e.plane[t].block[0] = rows;
+        rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+        rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+        rad_enc_copy_str(e.transform, "fwht128");
+        return e;
+    };
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+
+    /* 16 trunk experts (4 u4, 4 u3, 8 u2 interleaved so stock order is non-contiguous) and 8
+     * MXFP4 DSpark experts across 4 ranks, 4 output groups, 4 heads, 512-wide Engram > 256 D. */
+    Ds41Meta dm(2, false, true, 3);
+    auto set_kv = [&](const char* key, const char* val) {
+        for (size_t i = 0; i < dm.k.size(); ++i)
+            if (dm.k[i] == key) { dm.v[i] = val; dm.vp[i] = dm.v[i].c_str(); return; }
+        dm.k.push_back(key);
+        dm.v.push_back(val);
+        dm.kp.clear(); dm.vp.clear();
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            dm.kp.push_back(dm.k[i].c_str());
+            dm.vp.push_back(dm.v[i].c_str());
+        }
+        dm.meta.n_kv = (int)dm.kp.size();
+        dm.meta.kv_key = dm.kp.data();
+        dm.meta.kv_val = dm.vp.data();
+    };
+    set_kv("deepseek41.attention.output_group_count", "4");
+    set_kv("deepseek41.attention.q_lora_rank", "128");
+    set_kv("deepseek41.attention.output_lora_rank", "128");
+    set_kv("deepseek41.expert_count", "16");
+    set_kv("deepseek41.expert_feed_forward_length", "256");
+    set_kv("deepseek41.dspark.expert_count", "8");
+    set_kv("deepseek41.dspark.expert_used_count", "2");
+    set_kv("deepseek41.ple.layers", "1");
+    set_kv("deepseek41.ple.ngram_size", "3");
+    set_kv("deepseek41.ple.heads_per_ngram", "2");
+    set_kv("deepseek41.embedding_length_per_layer_input", "128");
+    set_kv("deepseek41.engram.pad_token_id", "2");
+    set_kv("engram_num_embeddings", "4096");
+    set_kv("vision_config.hidden_size", "256");
+    set_kv("vision_config.num_attention_heads", "4");
+    set_kv("vision_config.intermediate_size", "512");
+    set_kv("vision_config.num_hidden_layers", "1");
+    set_kv("vision_config.patch_size", "14");
+    set_kv("vision_config.downsample_ratio", "3");
+    set_kv("vision_config.rope_theta", "10000");
+    dm.meta.n_expert = 16;
+
+    auto setup_builder = [&](RadBuilder& b) {
+        b.kv_block = 2;
+        /* First match in b.encs wins (arch_fakes.h: substring match in order). */
+        b.encs.clear();
+        b.encs.push_back({ "blk.3.ffn_gate_up_exps", mx });
+        b.encs.push_back({ "blk.3.ffn_down_exps", mx });
+        /* Layer 1: interleaved u2/u3/u4 experts (4 u4, 4 u3, 8 u2). */
+        for (int e = 0; e < 16; ++e) {
+            const uint32_t gu_dt = (e % 2 == 0) ? RAD_U2 : RAD_U3;
+            const uint32_t dn_dt = (e % 4 == 1) ? RAD_U4 : gu_dt;
+            b.encs.push_back({ "blk.1.ffn_gate_up_exps." + std::to_string(e) + ".weight",
+                               enc_trellis(gu_dt, 256) });
+            b.encs.push_back({ "blk.1.ffn_down_exps." + std::to_string(e) + ".weight",
+                               enc_trellis(dn_dt, 256) });
+        }
+        b.encs.push_back({ "ffn_gate_up_exps", enc_trellis(RAD_U2, 256) });
+        b.encs.push_back({ "ffn_down_exps", enc_trellis(RAD_U2, 256) });
+        b.encs.push_back({ "ffn_gate_up_shexp", i8h });
+        b.encs.push_back({ "ffn_down_shexp", i8h });
+        b.encs.push_back({ "engram_kv.weight", i8h });
+        b.encs.push_back({ "attn_q_a.weight", i8h });
+        b.encs.push_back({ "attn_q_b.weight", i8h });
+        b.encs.push_back({ "attn_kv.weight", i8h });
+        b.encs.push_back({ "attn_compressor_kv.weight", i8h });
+        b.encs.push_back({ "indexer.attn_q_b.weight", i8h });
+        b.encs.push_back({ "attn_output_a.", i8h });
+        b.encs.push_back({ "attn_output_b.weight", i8h });
+        b.encs.push_back({ "dspark.fc.weight", i8h });
+        std::vector<float> prof(16);
+        for (int e = 0; e < 16; ++e) prof[(size_t)e] = (float)(e + 1);
+        b.expert_profile[1] = prof;
+    };
+
+    for (int world : { 1, 2, 4 }) {
+        std::vector<int32_t> rank0_order;
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            setup_builder(b);
+            RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+            c.max_spec = 3;
+            c.max_enc_patches = 36;
+            c.draft_coupling = 1;
+            setenv("RADIANCE_DS41_AR_PCN4", "1", 1);
+            setenv("RADIANCE_DS41_DEDUP_Q", "1", 1);
+            setenv("RADIANCE_DS41_QKV_MULTI", "1", 1);
+            REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+
+            const auto& m = *deepseek41::models[rank];
+            /* Layer 1 has 3 distinct cohorts (u2/u2, u3/u4, u3/u3): at world <= 2 every rank gets
+             * all 3 cohorts (even lengths); at world == 4 the 4 u4 and 4 u3 split as pairs across
+             * 2 ranks each while u2 spans the rest, so every rank has >= 1 even cohort. */
+            const auto& coh = m.layers[1].moe.cohorts;
+            CHECK(coh.size() >= (world <= 2 ? (size_t)3 : (size_t)1));
+            int64_t sum_len = 0;
+            for (const auto& co : coh) {
+                CHECK_EQ(co.len % 2, (int64_t)0);
+                sum_len += co.len;
+            }
+            CHECK_EQ(sum_len, (int64_t)(16 / world));
+
+            /* GlmRouter reorders projection, correction, and correction_vl identically across ranks. */
+            const RecWeight* rw_ = nullptr;
+            const RecWeight* rc_ = nullptr;
+            const RecWeight* rv_ = nullptr;
+            for (const auto& w : b.weights) {
+                if (w.name == "blk.1.glm_router.weight") rw_ = &w;
+                if (w.name == "blk.1.glm_router.correction") rc_ = &w;
+                if (w.name == "blk.1.glm_router.correction_vl") rv_ = &w;
+            }
+            REQUIRE(rw_ != nullptr);
+            REQUIRE(rc_ != nullptr);
+            REQUIRE(rv_ != nullptr);
+            CHECK_EQ(rw_->row_order.size(), (size_t)16);
+            CHECK(rw_->row_order == rc_->row_order);
+            CHECK(rw_->row_order == rv_->row_order);
+            if (rank == 0) rank0_order = rw_->row_order;
+            else CHECK(rw_->row_order == rank0_order);
+
+            /* DSpark stage blk.3 uses native MXFP4 (mxfp4a8 at a_group 32). */
+            REQUIRE_EQ(m.dsp.st.size(), (size_t)1);
+            REQUIRE_EQ(m.dsp.st[0].moe.cohorts.size(), (size_t)1);
+            const RecOp* mgu = b.op_of(m.dsp.st[0].moe.cohorts[0].op[0]);
+            const RecOp* mdn = b.op_of(m.dsp.st[0].moe.cohorts[0].op[1]);
+            REQUIRE(mgu != nullptr);
+            REQUIRE(mdn != nullptr);
+            CHECK_EQ(pstr(mgu, "dtype"), std::string("mxfp4a8"));
+            CHECK_EQ(pint(mgu, "a_group"), (int64_t)32);
+            CHECK_EQ(pstr(mdn, "dtype"), std::string("mxfp4a8"));
+            CHECK_EQ(pint(mdn, "a_group"), (int64_t)32);
+
+            /* Sizing declare (shape_probe) matches the full graph op-for-op. */
+            RadBuilder small;
+            setup_builder(small);
+            RadBuildCtx sc = c;
+            sc.max_tok = 8;
+            sc.shape_probe = 1;
+            REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &sc), RAD_OK);
+            unsetenv("RADIANCE_DS41_AR_PCN4");
+            unsetenv("RADIANCE_DS41_DEDUP_Q");
+            unsetenv("RADIANCE_DS41_QKV_MULTI");
+            CHECK_EQ(ops_differing(b, small, 8), 0);
+
+            /* Trunk decode + prefill + DSpark context + DSpark query step cleanly. */
+            auto dec = kit(b, { 4 }, {}, 0);
+            auto pre = kit(b, {}, { 12 }, 0);
+            auto dctx = context_pass(b, *dec);
+            auto dqry = query_pass(b, 1, 3, 3);
+            const auto steps = run_passes(
+                b, deepseek41::step, { dec.get(), pre.get(), dctx.get(), dqry.get() }, rank, world);
+            CHECK(steps_ok(steps));
+            for (const std::string& lf : lint_step(b, view(steps))) {
+                CHECK(lf.find("gemm_nt_q") == std::string::npos);
+                CHECK(lf.find("had_quant_act_i8g") == std::string::npos);
+            }
+            int n_gemm_q = 0, n_qkv_multi = 0, n_couple = 0, n_ar_pcn = 0;
+            for (const auto& st : steps) {
+                for (const auto& is : st->issues) {
+                    const RecOp* ro = b.op_of(is.op);
+                    if (ro && ro->op == "gemm_nt_q") {
+                        CHECK_EQ((int)is.opd.size(), 7);
+                        /* libr4d's gemm_nt_q writes C[r*N + c] with no output pitch, so y (operand 4)
+                         * must span every column of its destination buffer even when m.gr > 1. */
+                        CHECK_EQ(is.opd[4].cols, (int64_t)0);
+                        ++n_gemm_q;
+                    } else if (ro && ro->op == "gemm_nt_q_multi") {
+                        CHECK_EQ((int)is.opd.size(), 21);
+                        ++n_qkv_multi;
+                    } else if (ro && ro->op == "dflash_couple_propose") {
+                        CHECK_EQ((int)is.opd.size(), 10);
+                        ++n_couple;
+                    } else if (ro && ro->op == "ar_mhc_post_collapse_rmsnorm") {
+                        ++n_ar_pcn;
+                    }
+                }
+            }
+            CHECK(n_gemm_q > 0);
+            CHECK(n_qkv_multi >= 4);
+            CHECK_EQ(n_couple, 1);
+            if (world == 4) CHECK(n_ar_pcn >= 5);
+        }
+    }
+}

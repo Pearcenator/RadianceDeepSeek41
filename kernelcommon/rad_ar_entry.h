@@ -2438,12 +2438,13 @@ static int mhc_ti8_nbt(const RAD_AR_CFG_T& cfgv, const ArInst* in, long numel, l
 
 static int mhc_tail_nbt(const RadArgs* a, const RAD_AR_CFG_T& cfgv, const ArInst* in, long rows,
                         long n) {
-    if (!RAD_AR_FN(cfg_ar_tail)(a) || rows < 5 || rows > 32 || in->host) return 0;
+    if (!RAD_AR_FN(cfg_ar_tail)(a) || rows < 5 || rows > 96 || in->host) return 0;
     const long words16 = rows * n / 8;
     int nbt = cfgv.nblocks > 0 ? cfgv.nblocks
                                : nb_for_shard(words16 / in->world,
                                               in->nb_cap > 24 ? 24 : in->nb_cap);
-    const int max_nbt = in->max_blocks - (int)rows;
+    const int ep_min = rows < in->max_blocks / 2 ? (int)rows : in->max_blocks / 2;
+    const int max_nbt = in->max_blocks - (ep_min > 0 ? ep_min : 1);
     if (nbt > max_nbt) nbt = max_nbt;
     return nbt < 1 ? 0 : nbt;
 }
@@ -2474,7 +2475,8 @@ extern "C" int RAD_AR_FN(rad_ar_mhc_post_collapse_rmsnorm)(const RadArgs* a, Rad
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || xc.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
+    if (wire == 6 && xi.shape[0] > 32) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 
@@ -2575,7 +2577,8 @@ static int ar_mhc_post_wide_launch(const RadArgs* a, RadStream s, int expect_wor
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 ||
         cb.dtype != RAD_F32 || o.dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 32) return RAD_E_SHAPE;
+    if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 96) return RAD_E_SHAPE;
+    if (wire == 6 && xi.shape[0] > 32) return RAD_E_SHAPE;
     const long rows = xi.shape[0];
     if (rows * n > in->max_numel) return RAD_E_SHAPE;
 

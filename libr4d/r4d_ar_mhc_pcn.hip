@@ -575,7 +575,7 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
     if (!my_scratch || !my_flags || !seq_ctrs) return -1;
     if (gate && !gate_ctr) return -1;
     if (rank < 0 || rank >= WS) return -1;
-    if (M <= 0 || M > 32 || n <= 0 || n > 16384 || hc < 2 || hc > 8) return -2;
+    if (M <= 0 || M > 96 || n <= 0 || n > 16384 || hc < 2 || hc > 8) return -2;
     if (n % 16) return -3;
     if ((long)M * n / 8 > slot_stride16) return -7;
     if (!xc_ld) xc_ld = n;
@@ -611,8 +611,11 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
     const int thr = r4d_act_threads(M, n);
     const long n16 = ((long)M * n) >> 3;
     const long sh_max = n16 / WS + (n16 % WS ? 1 : 0);
-    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M <= 32 &&
-        tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
+    if (tail_nbt > 0 && tail_ctr && thr == 1024 && M >= 5 && M <= 96 &&
+        tail_nbt < R4D_AR_WIDE_MAX_BLOCKS && 2L * sh_max <= slot_stride16) {
+        const int ep = (tail_nbt + M <= R4D_AR_WIDE_MAX_BLOCKS) ? M
+                                                                 : (R4D_AR_WIDE_MAX_BLOCKS - tail_nbt);
+        if (ep < 1) return -2;
         try {
             r4d_ar_check_extent(my_flags, (long)tail_nbt * WS * (long)sizeof(unsigned int),
                                 "ar_mhc_post_collapse_rmsnorm", "my_flags");
@@ -626,7 +629,7 @@ static int ar_mhc_pcn_launch(const long* ps, const long* pf, R4D_AMP_REST_DECL) 
         }
 #define R4D_AMPT_L(FN)                                                                             \
         hipLaunchKernelGGL(FN,                                                                     \
-                           dim3((uint32_t)(tail_nbt + M)), dim3(1024), 0, (hipStream_t)stream,     \
+                           dim3((uint32_t)(tail_nbt + ep)), dim3(1024), 0, (hipStream_t)stream,    \
                            (uint16_t*)x, (const uint16_t*)h, hp, (const float*)post, ptp,          \
                            (const float*)comb, cbp, (uint16_t*)out, op, (const float*)pre, pp,     \
                            pst, (uint16_t*)xc, (uint32_t)xc_ld, (const void*)w, (uint16_t*)y,      \

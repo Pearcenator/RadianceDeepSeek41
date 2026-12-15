@@ -169,14 +169,15 @@ def main() -> None:
     offsets = [sum(sizes[:i]) for i in range(len(sizes))]
     mults = [m for row in engram_multipliers(layer_ids, max_ngram, cvocab) for m in row]
 
-    tensors = [("engram.token_map", "I32", "<i", token_map),
-               ("engram.layer_multipliers", "I64", "<q", mults),
-               ("engram.head_vocab_sizes", "I64", "<q", sizes),
-               ("engram.head_offsets", "I64", "<q", offsets)]
+    nl = len(layer_ids)
+    tensors = [("engram.token_map", "I32", "<i", token_map, [len(token_map)]),
+               ("engram.layer_multipliers", "I64", "<q", mults, [nl, len(mults) // nl]),
+               ("engram.head_vocab_sizes", "I64", "<q", sizes, [nl, len(sizes) // nl]),
+               ("engram.head_offsets", "I64", "<q", offsets, [nl, len(offsets) // nl])]
     header, blobs, off = {}, [], 0
-    for name, dt, fmt, vals in tensors:
+    for name, dt, fmt, vals, shape in tensors:
         b = struct.pack(f"<{len(vals)}{fmt[1]}", *vals)
-        header[name] = {"dtype": dt, "shape": [len(vals)], "data_offsets": [off, off + len(b)]}
+        header[name] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + len(b)]}
         blobs.append(b)
         off += len(b)
     header["__metadata__"] = {"format": "pt", "source": "radiance scripts/engram_tables.py"}

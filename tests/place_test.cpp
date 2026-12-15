@@ -2639,8 +2639,10 @@ TEST(a_second_lender_is_recalled_without_touching_the_first) {
     CHECK_EQ(kv_after, in_kv);
     CHECK_EQ(r.m.loan(Mover::kLendKV), kv_part);
 
-    /* Re-lent: the arena's slots fill again while the cache's stay put. */
+    /* Re-lent: cooldown holds off refilling immediately after a recall, then fills once elapsed. */
     CHECK_OK(r.m.set_loan(Mover::kLendArena, r.m.loan_ceiling(Mover::kLendArena)));
+    CHECK_OK(r.dispatch());
+    CHECK_EQ(r.m.loan_held(Mover::kLendArena), (int64_t)0);
     for (Deadline dl; !dl.passed();) {
         CHECK_OK(r.dispatch());
         int32_t n = 0;

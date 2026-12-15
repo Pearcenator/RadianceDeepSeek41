@@ -2874,7 +2874,24 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, bool ext_scatter) cons
 
 inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) const {
     vl_mask_ = batch->vl_mask;
-    step_rows(c_, batch->n_tok, &beside);
+    const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
+    const bool cut = ck > 0 && ck < T && batch->ckpt_cu;
+    if (cut && T > c.rows) {
+        /* As the bool overload: passes start again at the checkpoint, and the beside work (the
+         * ffn mix / DSpark beside, which reads the last layer's normed input) runs once with the
+         * step's first pass. */
+        for (int64_t a = 0; a < T; a = ck > a ? ck : T) {
+            const int64_t b = ck > a ? ck : T;
+            for (int64_t r0 = a; r0 < b; r0 += c.rows)
+                pass(c_, T, r0, b - r0 < c.rows ? b - r0 : c.rows, true,
+                     (a == 0 && r0 == 0) ? &beside : nullptr);
+        }
+        route_report(c_);
+        return;
+    }
+    split_tok = cut ? batch->ckpt_cu + 1 : nullptr;
+    step_rows(c_, T, &beside);
+    split_tok = nullptr;
 }
 
 inline void MoeQ::step_rows(RadCtx* c_, int64_t T, const Beside* beside, bool ext_scatter) const {

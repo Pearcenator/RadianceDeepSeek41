@@ -2388,9 +2388,15 @@ int Engine::plan() {
             weight_footprint(r->program, &wf, TablePlacement::Vram, TablePlacement::Disk,
                              device_is_host(), file_ != nullptr);
             /* The expert prefetch's stream, ring and buffers, when it can run: experts in a pinned
-             * pool, one rank, not --deterministic, and a spare DMA engine (asked before the free
-             * reading below, so its queue is already counted there). */
-            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic && cfg_.tp == 1 &&
+             * pool, one rank (or explicit RADIANCE_XP_TP=1 for host-heavy TP/EP fleets), not
+             * --deterministic, and a spare DMA engine (asked before the free reading below, so its
+             * queue is already counted there). */
+            const bool xp_tp_ok = []() {
+                const char* e = getenv("RADIANCE_XP_TP");
+                return e && atoi(e) > 0;
+            }();
+            if (wf.routed && wf.expert_unit_max > 0 && !cfg_.deterministic &&
+                (cfg_.tp == 1 || xp_tp_ok) &&
                 (cfg_.placement == "auto" || cfg_.placement == "expert_tiered") && rad_xp_supported(r->device)) {
                 /* Routed layers counted as Ctx::bind_routing does, including a head past the trunk. */
                 int64_t nl = r->program.meta.n_layers;
@@ -3649,7 +3655,11 @@ int Engine::start() {
      * stream beside it starts every ordered dispatch about 11 us later (Qwen3.8-Flash-Next at
      * --tp 2, one sequence: 724 ordered starts a pass, 20.5 ms a step against 10.1 without it; four
      * and eight sequences 5 % and 1 % slower with it). */
-    if (!cfg_.deterministic && cfg_.tp == 1)
+    const bool xp_tp_ok = []() {
+        const char* e = getenv("RADIANCE_XP_TP");
+        return e && atoi(e) > 0;
+    }();
+    if (!cfg_.deterministic && (cfg_.tp == 1 || xp_tp_ok))
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             uint64_t lo[kXpMaxPools], hi[kXpMaxPools], st[kXpMaxPools];

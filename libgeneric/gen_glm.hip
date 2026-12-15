@@ -232,6 +232,7 @@ __global__ void __launch_bounds__(256)
 
 int clamped_quant_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
+    if (a->n_t > 4 && gen_opt(a, 4)) return RAD_E_UNSUPPORTED;
     const auto &gu = a->t[0], &q = a->t[1], &sc = a->t[2];
     const RadTensor* y = a->n_t > 3 ? gen_opt(a, 3) : nullptr;
     const long n = gen_geti_or(a, "n", 0), nkb = (n + 127) / 128;

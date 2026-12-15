@@ -943,7 +943,8 @@ TEST(ds41_multirate_iqr_v4_tp4_and_mxfp4_dspark_declare_and_step_cleanly) {
                     } else if (ro && ro->op == "dflash_couple_propose") {
                         CHECK_EQ((int)is.opd.size(), 10);
                         ++n_couple;
-                    } else if (ro && ro->op == "ar_mhc_post_collapse_rmsnorm") {
+                    } else if (ro && (ro->op == "ar_mhc_post_collapse_rmsnorm" ||
+                                      ro->op == "ar_mhc_post_collapse_rmsnorm_had_quant_i8g")) {
                         ++n_ar_pcn;
                     }
                 }

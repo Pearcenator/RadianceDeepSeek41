@@ -2073,6 +2073,8 @@ int Mover::fill(size_t klass, int64_t room, HeatEngine* heat) {
 int Mover::balance(HeatEngine* heat) {
     if (!plan_ || !plan_->dynamic) return RAD_OK;
     bool touched = false;
+    const bool allow_fill = reclaim_cooldown_ <= 0;
+    if (reclaim_cooldown_ > 0) --reclaim_cooldown_;
 
     for (size_t c = 0; c < pools_.size(); ++c) {
         ClassPools& cp = pools_[c];
@@ -2193,10 +2195,13 @@ int Mover::balance(HeatEngine* heat) {
          * trying to hand back. */
         if (drained) { touched = true; continue; }
 
-        /* ---- Then fill every free slot past the working reserve and the turnover slots. */
-        const int64_t room = cp.slab.n_free() - cp.n_work - turn;
-        RAD_TRY(fill(c, room, heat));
-        if (room > 0) touched = true;
+        /* ---- Then fill every free slot past the working reserve and the turnover slots, unless
+         * a recent loan recall is still in cooldown. */
+        if (allow_fill) {
+            const int64_t room = cp.slab.n_free() - cp.n_work - turn;
+            RAD_TRY(fill(c, room, heat));
+            if (room > 0) touched = true;
+        }
     }
     if (!touched) return flush_moves();
     count_flex();
@@ -2218,6 +2223,7 @@ int Mover::idle_tick(HeatEngine* heat) {
 int Mover::reclaim(int lender, int64_t amount, HeatEngine* heat) {
     RAD_TRY(set_loan(lender, amount));
     if (loan_held(lender) <= loan_[lender]) return RAD_OK;
+    reclaim_cooldown_ = kLoanFillCooldown;
     if (!compute_ || !mover_) {
         RAD_ERR("mover: a loan cannot be recalled with no compute stream bound; nothing orders "
                 "the kernels that may still read the slots");

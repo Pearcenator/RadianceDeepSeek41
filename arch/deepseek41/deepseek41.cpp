@@ -339,6 +339,9 @@ struct Layer {
     int tap_col = -1;
     /* A DSpark stage's context pass: its window key from the projected trunk rows. */
     rad_op d_kv = 0, d_kvf = 0, d_kvn = 0, d_kvrope = 0, d_kvq = 0, d_kvst = 0;
+    /* Weight prefetches into L3 cache behind TP all-reduces (decl_prefetch / prefetch_beside). */
+    rad_op pf_f = 0, pf_a = 0;
+    rad_weight pf_f_w = 0, pf_a_w = 0;
 };
 
 /* The DSpark block drafter (the checkpoint's mtp.0 .. mtp.{n-1}; official inference/model.py DSparkBlock,
@@ -400,6 +403,8 @@ struct Dsp {
     rad_op wfill = 0, wag = 0, wmarkov = 0;
     std::vector<rad_op> wstep;
     std::vector<Layer> st;
+    /* Last trunk step's tap slice [last_tap_r0, last_tap_r0 + last_tap_rn) out of last_tap_T. */
+    int64_t last_tap_r0 = 0, last_tap_rn = 0, last_tap_T = 0;
 };
 
 /* A dense linear's int8 activation pair, keyed by the GEMM op a linear() declared: the quantiser
@@ -858,8 +863,39 @@ static rad_op post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows, ra
 
 /* Row cap of libr4d's ar_mhc_post_collapse_rmsnorm (up to 16 concurrent sequences * 6 verify rows = 96).
  * Declaration and the row the MoE block hands off share this bound, so a prefill wider than it
- * keeps the separate all-reduce. */
+ * keeps the separate all-reduce. Tunable via RADIANCE_DS41_AR_PCN_MAX_ROWS (1..96) so high-concurrency
+ * decode can cross over to coded_u4 twoshot_coded all-reduce earlier. */
 static constexpr int64_t kArPcnMaxRows = 96;
+static int64_t ar_pcn_max_rows() {
+    if (const char* e = std::getenv("RADIANCE_DS41_AR_PCN_MAX_ROWS")) {
+        const int64_t x = std::strtoll(e, nullptr, 10);
+        if (x >= 1 && x <= kArPcnMaxRows) return x;
+    }
+    return kArPcnMaxRows;
+}
+
+static int64_t ds41_prefetch_bytes() {
+    if (const char* e = std::getenv("RADIANCE_DS41_PREFETCH_KB")) {
+        const int64_t kb = std::strtoll(e, nullptr, 10);
+        return kb > 0 ? kb * 1024 : 0;
+    }
+    return 0;
+}
+
+/* DSpark attends only over its sliding window (c.window context keys before the anchor); on a
+ * single-sequence long prefill chunk without a mid-step checkpoint cut, rows before the final
+ * (c.window + 32) suffix are immediately evicted from the window and never read. */
+static void dsp_context_span(const Cfg& c, const RadBatch* batch, int64_t* r0_out, int64_t* rn_out) {
+    const int64_t T = batch ? batch->n_tok : 0;
+    const int64_t keep = c.window > 0 ? c.window + 32 : 0;
+    if (batch && keep > 0 && batch->n_seq == 1 && T > keep && batch->ckpt_cut <= 0) {
+        *r0_out = T - keep;
+        *rn_out = keep;
+    } else {
+        *r0_out = 0;
+        *rn_out = T;
+    }
+}
 
 /* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
  * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
@@ -881,7 +917,7 @@ static rad_op ar_post_collapse_norm(RadBuilder* b, const Model& m, int64_t rows,
                       (m.c.n_embd % 32) != 0))
         return 0;
     if (wire == 0 && ar_wide_write_rows(m.g) < 1) return 0;
-    const int64_t ar_rows = std::min<int64_t>(rows, kArPcnMaxRows);
+    const int64_t ar_rows = std::min<int64_t>(rows, ar_pcn_max_rows());
     if (ar_rows < 1) return 0;
     return fused(b, "ar_mhc_post_collapse_rmsnorm",
                  { RAD_RANGE("M", 1, ar_rows), RAD_INT("n", m.c.n_embd), RAD_INT("hc", m.c.hc),
@@ -1880,7 +1916,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     /* The coded routed gate_up fills the card on its own at decode, so the shared gate_up and
      * mix_f go under the router's projection instead (MoeQ::sh_router_rows). The fused collapse's
      * row cap is the decode bound here too. */
-    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = kArPcnMaxRows;
+    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
     L.post_f = op(b, "mhc_post", hcp, {}, { m.act.x, m.h1, m.post, m.comb }, { m.h0 });
     return RAD_OK;
 }
@@ -2165,7 +2201,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
         if (!L.quant_f) return RAD_E_INVAL;
     }
     DS_TRY(L.moe.declare(b, nm, g, l, d.mw, s, false, false));
-    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = kArPcnMaxRows;
+    if (m.trim & kTrimShRouter) L.moe.sh_router_rows = ar_pcn_max_rows();
     L.post_f = op(b, "mhc_post", hcp, {}, { d.act.x, d.h1, d.post, d.comb }, { d.h0 });
     return L.mix_a && (L.col_a || L.cn_a || L.pcn_a) && L.post_a && L.mix_f &&
            (L.pcn_f || L.cn_f || (L.col_f && L.norm_f)) && L.post_f ? RAD_OK : RAD_E_INVAL;
@@ -2404,7 +2440,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     }
     if (!m.zero && g.world == 4 && m.ar_pcn4) {
         const bool ti8 = !g.wire_exact && g.world == 4;
-        const int64_t ar_cap = std::min<int64_t>(Q, kArPcnMaxRows);
+        const int64_t ar_cap = std::min<int64_t>(Q, ar_pcn_max_rows());
         for (size_t si = 0; si < d.st.size(); ++si) {
             const bool has_next_ar = (si + 1 < d.st.size()) ? (d.st[si + 1].ar_pcn_a != 0)
                                                             : (d.ar_pcn_fin != 0);
@@ -2412,6 +2448,18 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
             d.st[si].moe.ar_out = true;
             d.st[si].moe.ar_out_take = ti8 ? kArOutBoth : kArOutExact;
             d.st[si].moe.ar_out_rows = ar_cap;
+        }
+    }
+    if (!m.zero && g.world > 1 && !ctx->weight_prefetch_off) {
+        const int64_t pf_bytes = ds41_prefetch_bytes();
+        if (pf_bytes > 0) {
+            for (size_t si = 0; si < d.st.size(); ++si) {
+                auto& L = d.st[si];
+                L.pf_f_w = L.moe.sh_gate_up.w ? L.moe.sh_gate_up.w : L.moe.glm_router.projection;
+                if (L.pf_f_w) L.pf_f = decl_prefetch(b, L.pf_f_w, pf_bytes);
+                L.pf_a_w = (si + 1 < d.st.size()) ? d.st[si + 1].wq_a : m.head;
+                if (L.pf_a_w) L.pf_a = decl_prefetch(b, L.pf_a_w, pf_bytes);
+            }
         }
     }
     d.gather = op(b, "gather_rows", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
@@ -2798,7 +2846,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     if (ar_pcn_world(m)) {
         const bool ti8 = !m.g.wire_exact && m.g.world == 4;
-        const int64_t ar_cap = std::min<int64_t>(T, kArPcnMaxRows);
+        const int64_t ar_cap = std::min<int64_t>(T, ar_pcn_max_rows());
         for (size_t i = 0; i + 1 < m.layers.size(); ++i) {
             if (!m.layers[i + 1].ar_pcn_a) continue;
             m.layers[i].moe.ar_out = true;
@@ -2809,6 +2857,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.layers.back().moe.ar_out = true;
             m.layers.back().moe.ar_out_take = ti8 ? kArOutBoth : kArOutExact;
             m.layers.back().moe.ar_out_rows = ar_cap;
+        }
+    }
+    if (!m.zero && g.world > 1 && !ctx->weight_prefetch_off) {
+        const int64_t pf_bytes = ds41_prefetch_bytes();
+        if (pf_bytes > 0) {
+            for (size_t i = 0; i < m.layers.size(); ++i) {
+                auto& L = m.layers[i];
+                L.pf_f_w = L.moe.sh_gate_up.w ? L.moe.sh_gate_up.w : L.moe.glm_router.projection;
+                if (L.pf_f_w) L.pf_f = decl_prefetch(b, L.pf_f_w, pf_bytes);
+                L.pf_a_w = (i + 1 < m.layers.size()) ? m.layers[i + 1].wq_a : m.head;
+                if (L.pf_a_w) L.pf_a = decl_prefetch(b, L.pf_a_w, pf_bytes);
+            }
         }
     }
     if (!m.pcn_fin)
@@ -2853,33 +2913,69 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 }
 
 /* ------------------------------------------------------------------ step */
+/* Layer-20 CED (Causal Encoder-Decoder) non-final prefill early exit.
+ * In DeepSeek-V4.1, every global compressed KV cache and index-K cache is written at or below
+ * max(kv_src) (layer 20); layers above it write only the 128-token sliding window and DSpark taps.
+ * On a single-sequence non-final prefill chunk with no logits and no checkpoint snapshot, exiting
+ * right after max(kv_src)'s KV/index-K write skips ~49% of layers (L20 attn+MoE and L21..39):
+ *   - opt-in via RADIANCE_DS41_CED_SKIP=1 (default off so stock prefill path remains unchanged on
+ *     the same image unless explicitly enabled for A/B).
+ *   - RADIANCE_DS41_CED_REPLAY=0 (default when CED_SKIP=1): requires n_ahead >=
+ *     (n_layer - max_kv_src - 1) * window (2432 tokens on 40-layer DS4.1), 100% bit-exact (0.0000 KLD).
+ *   - RADIANCE_DS41_CED_REPLAY=1: requires n_ahead >= window (128 tokens), matching DeepSeek-V4.1
+ *     §3.2.2 Decoder SWA Bounded Replay. */
+static int ced_skip_after_layer(const Cfg& c, const RadBatch* batch) {
+    const char* s = std::getenv("RADIANCE_DS41_CED_SKIP");
+    if (!s || std::strcmp(s, "1") != 0) return -1;
+    if (!batch || batch->phase != RAD_PHASE_PREFILL || batch->n_seq != 1 || batch->n_tok <= 16 ||
+        batch->n_out != 0 || batch->n_checkpoints != 0 || batch->ckpt_cut > 0)
+        return -1;
+    int max_src = -1;
+    for (int64_t s : c.kv_src)
+        if ((int)s > max_src) max_src = (int)s;
+    if (max_src < 0 || max_src + 1 >= c.n_layer) return -1;
+    for (int64_t p : c.ple)
+        if (p > max_src) return -1;
+    bool replay = false;
+    if (const char* s = std::getenv("RADIANCE_DS41_CED_REPLAY"))
+        if (!std::strcmp(s, "1")) replay = true;
+    const int64_t margin = replay ? c.window : (c.n_layer - max_src - 1) * c.window;
+    return batch->n_ahead >= margin ? max_src : -1;
+}
+
 /* The drafter's context pass (draft_pass < 0): the trunk step's rows, in order. */
 static void dsp_context(RadCtx* x, Model& m, const RadBatch* batch) {
     const auto& d = m.dsp;
     const auto& g = m.g;
     const int64_t T = batch->n_tok, hd = m.c.head_dim;
     if (T <= 0 || m.zero) return;   /* an attention-zero rank keeps no keys (its cache is zeroed) */
+    if (d.last_tap_T == T && d.last_tap_rn == 0 && batch->n_out == 0) return;
     const auto* kb = kv_batch(batch, d.kv);
     if (!kb || !kb->slot_mapping) {
         rad_step_fail(x, "deepseek41: the DSpark cache has no slots on a context pass");
         return;
     }
-    const RadOperand pos = praw(batch->positions, RAD_I32, T);
-    RAD_ISSUE_N(x, d.c_tab, T, pos, brows(m.cs_a, g.max_ctx));
-    lin_issue(x, m, d.c_fc, T, brows(d.src, T), d.fc, brows(d.c, T));
-    RAD_ISSUE_N(x, d.c_norm, T, brows(d.c, T), RAD_W(d.main_norm), brows(d.cn, T));
+    int64_t r0 = 0, rn = T;
+    if (d.last_tap_T == T && d.last_tap_rn > 0 && d.last_tap_r0 + d.last_tap_rn <= T) {
+        r0 = d.last_tap_r0;
+        rn = d.last_tap_rn;
+    }
+    const RadOperand pos = praw(batch->positions + r0, RAD_I32, rn);
+    RAD_ISSUE_N(x, d.c_tab, rn, pos, brows(m.cs_a, g.max_ctx));
+    lin_issue(x, m, d.c_fc, rn, brows(d.src, rn), d.fc, brows(d.c, rn));
+    RAD_ISSUE_N(x, d.c_norm, rn, brows(d.c, rn), RAD_W(d.main_norm), brows(d.cn, rn));
     for (const auto& L : d.st) {
-        lin_issue(x, m, L.d_kv, T, brows(d.cn, T), L.wkv, brows(d.ckv, T));
+        lin_issue(x, m, L.d_kv, rn, brows(d.cn, rn), L.wkv, brows(d.ckv, rn));
         if (L.d_kvf) {
-            RAD_ISSUE_N(x, L.d_kvf, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T),
+            RAD_ISSUE_N(x, L.d_kvf, rn, brows(d.ckv, rn), RAD_W(L.kv_norm), brows(d.ckvn, rn),
                         brows(m.cs_a, g.max_ctx), pos);
         } else {
-            RAD_ISSUE_N(x, L.d_kvn, T, brows(d.ckv, T), RAD_W(L.kv_norm), brows(d.ckvn, T));
-            RAD_ISSUE_N(x, L.d_kvrope, T, brows(d.ckvn, T), brows(m.cs_a, g.max_ctx), pos);
-            if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, T, brows(d.ckvn, T));
+            RAD_ISSUE_N(x, L.d_kvn, rn, brows(d.ckv, rn), RAD_W(L.kv_norm), brows(d.ckvn, rn));
+            RAD_ISSUE_N(x, L.d_kvrope, rn, brows(d.ckvn, rn), brows(m.cs_a, g.max_ctx), pos);
+            if (L.d_kvq) RAD_ISSUE_N(x, L.d_kvq, rn, brows(d.ckvn, rn));
         }
-        RAD_ISSUE_N(x, L.d_kvst, T, bcol(d.ckvn, 0, hd / 2, T), bcol(d.ckvn, hd / 2, hd / 2, T),
-                    praw(kb->slot_mapping, RAD_I32, T), kv_cache(d.kv, L.l));
+        RAD_ISSUE_N(x, L.d_kvst, rn, bcol(d.ckvn, 0, hd / 2, rn), bcol(d.ckvn, hd / 2, hd / 2, rn),
+                    praw(kb->slot_mapping + r0, RAD_I32, rn), kv_cache(d.kv, L.l));
     }
 }
 
@@ -3007,7 +3103,8 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
             if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(d.oa, T), L.wo_b, brows(d.attn_out, T));
         }
-        const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
+        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_max_rows();
+        if (L.pf_f && (L.ar_attn || ar_f)) prefetch_beside(x, L.pf_f, L.pf_f_w, T);
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(d.attn_out, T), RAD_NONE);
         if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(d.attn_out, T), brows(d.h0, T), brows(d.post, T),
@@ -3037,6 +3134,7 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
         L.moe.step(x, batch, dbs);
         const Layer* nx = si + 1 < d.st.size() ? &d.st[si + 1] : nullptr;
         const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
+        if (L.pf_a && hand_ar) prefetch_beside(x, L.pf_a, L.pf_a_w, T);
         if (nx && nx->ar_pcn_a && hand_ar)
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
                         brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
@@ -3209,6 +3307,20 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_NONE);
     }
 
+    const int ced_skip_after = ced_skip_after_layer(c, batch);
+    int64_t tap_r0 = 0, tap_rn = T;
+    if (m.dsp.on && !m.zero) {
+        if (ced_skip_after >= 0) {
+            tap_r0 = 0;
+            tap_rn = 0;
+        } else {
+            dsp_context_span(c, batch, &tap_r0, &tap_rn);
+        }
+        m.dsp.last_tap_r0 = tap_r0;
+        m.dsp.last_tap_rn = tap_rn;
+        m.dsp.last_tap_T  = T;
+    }
+
     for (auto& L : m.layers) {
         const int l = L.l;
         const int64_t r = L.r;
@@ -3233,7 +3345,13 @@ static void step(RadCtx* x, const RadBatch* batch) {
                             bcol(m.ekv, c.hc * D, D, T), RAD_W(L.e_gate), brows(m.h1, T));
             RAD_ISSUE_N(x, L.e_back, T, brows(m.h1, T), brows(m.h0, T));
         }
-        if (L.tap) RAD_ISSUE_N(x, L.tap, T, brows(m.h0, T), bcol(m.dsp.src, L.tap_col * D, D, T));
+        if (L.tap) {
+            if (tap_r0 == 0 && tap_rn == T)
+                RAD_ISSUE_N(x, L.tap, T, brows(m.h0, T), bcol(m.dsp.src, L.tap_col * D, D, T));
+            else
+                RAD_ISSUE_N(x, L.tap, tap_rn, brow_slice(m.h0, tap_r0, tap_rn, c.hc * D),
+                            bcol(m.dsp.src, L.tap_col * D, D, tap_rn));
+        }
         /* Issue order of the connections' mixes (Ctx::haz_mark: a recorded pass leaves a dispatch
          * unordered when it touches nothing in flight). Each connection's collapse reads the gates
          * the previous connection's mix wrote, never what its own mix writes, and nothing reads a
@@ -3255,12 +3373,14 @@ static void step(RadCtx* x, const RadBatch* batch) {
                             RAD_W(L.attn_norm), brows(m.xn, T));
             /* 0 under pcn_a: issued for the previous post_f. The attention-zero rank's fused
              * form (three ranks, opted in) has collapsed already on the steps that took it. */
-            else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= kArPcnMaxRows))
+            else if (L.col_a && !(m.zero && L.ar_pcn_a && T <= ar_pcn_max_rows()))
                 RAD_ISSUE_N(x, L.col_a, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T));
         };
+        const bool ced_stop = ced_skip_after >= 0 && l == ced_skip_after;
         col_a();
-        if (!late) mix_a();
+        if (!late && !ced_stop) mix_a();
         if (m.zero) {
+            if (ced_stop) break;
             RAD_ISSUE_N(x, L.attn_fill, T, brows(m.attn_out, T));
         } else {
             if (L.norm_a)
@@ -3454,6 +3574,21 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 }
             };
 
+            if (ced_stop && L.c_gemm) {
+                /* Final KV-source layer on a non-final prefill chunk: write only the global
+                 * compressed latent + index keys, then exit before L20 attention/MoE and L21..39. */
+                c_gemm();
+                c_work();
+                c_pool();
+                c_tail();
+                c_norm();
+                k_gemm();
+                c_tab();
+                k_norm();
+                l_rope(); k_rope();
+                l_q(); k_q(); l_st(); k_st();
+                break;
+            }
             /* The fused window-key op (kv_f) is one workgroup that outlasts q_an several times
              * over. Beside q_an it would hold up q_b, which is ordered behind q_an and so waits for
              * every dispatch in flight; issued after q_b it joins q_b's dispatches and runs under
@@ -3539,8 +3674,10 @@ static void step(RadCtx* x, const RadBatch* batch) {
             if (late) mix_a();
             lin_issue(x, m, L.o_b, T, brows(m.oa, T), L.wo_b, brows(m.attn_out, T));
         }
-        /* A wider step keeps the separate all-reduce, on every rank alike (kArPcnMaxRows). */
-        const bool ar_f = L.ar_pcn_f && T <= kArPcnMaxRows;
+        /* A wider step keeps the separate all-reduce, on every rank alike (ar_pcn_max_rows). */
+        const bool ar_f = L.ar_pcn_f && T <= ar_pcn_max_rows();
+        if (L.pf_f && (L.ar_attn || ar_f))
+            prefetch_beside(x, L.pf_f, L.pf_f_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         if (L.ar_attn && !ar_f) RAD_ISSUE_N(x, L.ar_attn, T * D, brows(m.attn_out, T), RAD_NONE);
         if (ar_f)
             RAD_ISSUE_N(x, L.ar_pcn_f, T, brows(m.attn_out, T), brows(m.h0, T), brows(m.post, T),
@@ -3579,6 +3716,8 @@ static void step(RadCtx* x, const RadBatch* batch) {
         /* post_f, or post_f with the next collapse + norm (the next layer's pcn_a, or pcn_fin). */
         const Layer* nx = L.l + 1 < c.n_layer ? &m.layers[(size_t)L.l + 1] : nullptr;
         const bool hand_ar = L.moe.ar_out && T <= L.moe.ar_out_rows;
+        if (L.pf_a && hand_ar)
+            prefetch_beside(x, L.pf_a, L.pf_a_w, batch->phase == RAD_PHASE_DECODE ? T : INT64_MAX);
         /* The fused form only while the step fits its cap, matching L.moe.issues_ar(T) identically. */
         if (nx && nx->ar_pcn_a && hand_ar)
             RAD_ISSUE_N(x, nx->ar_pcn_a, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
@@ -3600,6 +3739,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
             RAD_ISSUE_N(x, L.post_f, T, brows(m.act.x, T), brows(m.h1, T), brows(m.post, T),
                         brows(m.comb, T), brows(m.h0, T));
     }
+    if (ced_skip_after >= 0) return;
     if (m.pcn_fin) {
     } else if (m.cn_fin) {
         RAD_ISSUE_N(x, m.cn_fin, T, brows(m.h0, T), brows(m.pre_f, T), brows(m.xcol, T),

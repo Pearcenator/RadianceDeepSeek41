@@ -463,11 +463,12 @@ struct StepRun {
     int rc = RAD_OK;
     std::unique_ptr<Kit> dec, pre;
     std::vector<std::unique_ptr<RadCtx>> steps;
-    StepRun(int rank, int world) {
+    StepRun(int rank, int world, int64_t max_tok = 64) {
         Ds41Meta dm(2, false, false, 4);
         b.kv_block = 2;
         ds41_encs(b);
-        const RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+        build.max_tok = max_tok;
         const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
         if (rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return; }
         dec = kit(b, { 1, 1 }, {});
@@ -535,7 +536,10 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
         const auto& m = *deepseek41::models[0];
         for (int l = 0; l < 4; ++l) {
             tp4[l] = m.layers[(size_t)l].ar_pcn_a != 0;
-            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)0);
+            /* Wave 4 declares the MoE hand-off's row cap on four ranks too (was 0 there):
+             * the next layer's fused op takes it, capped at min(max_tok 64, 96). */
+            const bool hands4 = l + 1 < 4 && m.layers[(size_t)(l + 1)].ar_pcn_a != 0;
+            CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)(hands4 ? 64 : 0));
         }
     }
     CHECK_EQ(hash4[0], hash4[1]);
@@ -548,25 +552,25 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             int stock_ar = 0;
             {
                 Pcn3Env env(nullptr);
-                StepRun s(rank, world);
+                StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
                 stock_dec = issued_ops(s.b, *s.steps[0]);
                 stock_ar = count_issued(stock_dec, "all_reduce");
                 CHECK_EQ(count_op(s.b, fused), 0);
-                auto wide = kit(s.b, {}, { 40 }, 0);
+                auto wide = kit(s.b, {}, { 128 }, 0);
                 const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
             {
                 Pcn3Env env("0");
-                StepRun s(rank, world);
+                StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 CHECK_EQ(s.hash(), stock);
             }
             Pcn3Env env("1");
-            StepRun s(rank, world);
+            StepRun s(rank, world, 256);
             REQUIRE_EQ(s.rc, RAD_OK);
             CHECK(steps_ok(s.steps));
             if (world != 3) { CHECK_EQ(s.hash(), stock); continue; }
@@ -601,8 +605,8 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
                              stock_dec.size() - (size_t)(m.zero ? 2 : 1) * n_fused - (size_t)n_f);
                 }
             }
-            /* 40 rows: past the cap, so the MoE block reduces and the plain op runs, as stock */
-            auto wide = kit(s.b, {}, { 40 }, 0);
+            /* 128 rows: past the cap, so the MoE block reduces and the plain op runs, as stock */
+            auto wide = kit(s.b, {}, { 128 }, 0);
             const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
             CHECK(steps_ok(ws));
             CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
@@ -645,7 +649,7 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
             std::set<std::string> stock_lint;
             {
                 TrimEnv env(nullptr);
-                StepRun s(rank, world);
+                StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
                 stock_lint = s.lint();
@@ -654,20 +658,20 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 CHECK_EQ(stock_routed, (size_t)4);
                 CHECK_EQ(s.b.route_table, (rad_buf)0);
                 CHECK_EQ(count_issued(before_select(stock_dec), mix), 0);
-                auto wide = kit(s.b, {}, { 40 }, 0);
+                auto wide = kit(s.b, {}, { 128 }, 0);
                 const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
             {
                 TrimEnv env("0");
-                StepRun s(rank, world);
+                StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 CHECK_EQ(s.hash(), stock);
             }
             for (int bits : { 1, 2, 4, 7 }) {
                 TrimEnv env(std::to_string(bits).c_str());
-                StepRun s(rank, world);
+                StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 CHECK(steps_ok(s.steps));
                 CHECK(s.hash() != stock);
@@ -675,7 +679,7 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 const auto& m = *deepseek41::models[rank];
                 REQUIRE(m.g.n_ff > 0);   /* every rank of this model holds shared width */
                 const auto got = issued_ops(s.b, *s.steps[0]);
-                auto wide = kit(s.b, {}, { 40 }, 0);
+                auto wide = kit(s.b, {}, { 128 }, 0);
                 const auto ws = run_passes(s.b, deepseek41::step, { wide.get() }, rank, world);
                 CHECK(steps_ok(ws));
                 const auto got_wide = issued_ops(s.b, *ws[0]);

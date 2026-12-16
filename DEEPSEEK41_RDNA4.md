@@ -26,10 +26,27 @@ All nine templates passed Radiance's config parser. The Wave 4 benchmark used a 
 
 ## Wave 5-8 settings
 
-The [TP4 / 256](configs/ds41-tp4-256gib.yaml) preset carries the Dec 15, 2026 settings. Both are lossless (no change to the output distribution):
+The [TP4 / 256](configs/ds41-tp4-256gib.yaml) preset carries the Dec 15, 2026 settings. What each one does to the output, measured with greedy log-probability probes against a run without speculative decoding (Dec 15, 2026, four R9700 cards):
+
+- `kv-cache-dtype: fp8` is exact: identical tokens to a `bf16` KV cache at 16K, 32K, 60K and a 32K prefix-cache resume (maximum log-probability difference 0.00000).
+- `RADIANCE_DS41_CED_SKIP=1` is exact (below).
+- Speculative decoding is not bit-identical to plain decoding, in stock Radiance or here. The verify step computes several rows at once, so log-probabilities move by up to about 0.26 nats and a token can flip where the top two candidates are nearly tied. Stock speculative settings and the K3 setting below both fall in that range; fixed and adaptive depth also differ from each other. Set `num-speculative-tokens: 0` if you need bit-identical output.
+
+The two settings:
 
 - `RADIANCE_DS41_CED_SKIP=1` (environment variable) skips layer-20 context work that the prompt pass does not need. It engages only on prompt chunks that write no checkpoint, so the preset sets `checkpoint-interval: 65536`. On four R9700 cards, 64K cold prefill went from 3,233 to 5,825 tok/s. A probe at 16K, 32K, 60K and a 32K prefix-cache resume produced identical tokens with and without it (maximum log-probability difference 0.00000).
 - `draft-depth: adaptive` with `draft-depth-min: 3`, `draft-depth-max: 3` and `draft-depth-stop: 0` verifies 3 of the drafter's 5 tokens each step. Steady decode rose from 79.5 to 83.8 tok/s, and aggregate throughput at 8 and 16 concurrent requests rose about 13%.
+
+Speculative decoding pays at low concurrency and costs throughput at 8 or more requests at once. Same build, cards and preset with FP8 KV (Dec 15, 2026, BetterBench 0.6.1, 32 requests a level), aggregate tok/s with drafting off against the K3 setting:
+
+| Requests at once | Drafting off | K3 |
+|---:|---:|---:|
+| 1 | 59.0 | 81.3 |
+| 4 | 154.5 | 151.1 |
+| 8 | 199.1 | 182.0 |
+| 16 | 236.4 | 197.0 |
+
+If your server mostly runs 8 or more requests at once, set `num-speculative-tokens: 0`. Upstream's `draft-max-lanes: N` turns drafting off above N decoding requests; it has not been measured on this model yet.
 
 Other presets keep speculative decoding off and the default checkpoint interval; the environment variable does nothing there unless a chunk writes no checkpoint.
 

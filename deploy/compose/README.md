@@ -5,7 +5,7 @@ its cards when a request names it ([`docs/MULTIMODEL.md`](../../docs/MULTIMODEL.
 directory to the serving host, fill in `.env` from `.env.example`, and run one of them
 ([`docs/DOCKER.md`](../../docs/DOCKER.md) has the details):
 
-The DeepSeek-V4.1 presets under `configs/` need no environment variables for six speed settings; the compose start sets `RADIANCE_DS41_CHAIN=1` for the seventh, which stays opt-in because the `libr4d` chain gate is process-wide and changes other plugins' launches too (62.4 against 58.7 tok/s no drafting; 111.4 against 99.1 with drafting on; see `DEEPSEEK41_RDNA4.md#speed-settings` in the repository root).
+The DeepSeek-V4.1 presets under `configs/` need no environment variables for six speed settings; the compose files pass `RADIANCE_DS41_CHAIN` through and `.env.example` sets it to 1; it stays opt-in because the `libr4d` chain gate is process-wide and changes other plugins' launches too (62.4 against 58.7 tok/s no drafting; 111.4 against 99.1 with drafting on; see `DEEPSEEK41_RDNA4.md#speed-settings` in the repository root).
 
 ```sh
 docker compose -f tp2.yaml up -d      # start; it comes back after a reboot

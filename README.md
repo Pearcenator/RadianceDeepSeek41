@@ -10,12 +10,74 @@ This branch packages the DeepSeek-V4.1-Flash-1214 RDNA4 engine patch with exampl
 
 Use the [RDNA4 setup guide](DEEPSEEK41_RDNA4.md) and [model download](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD). The low-RAM configs are parser-checked starting points, not benchmarked fit claims.
 
-Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, Dec 15, 2026): 105.3 tok/s single-request decode (weighted task mix), 133 ms time to first token, and 5,752 tok/s cold prefill at the 64K depth (8.2 s to first token on a 47,000-token prompt, down from 14.8 s). Aggregate throughput at 1 / 4 / 8 / 16 concurrent requests: 83.0 / 141.5 / 174.6 / 194.4 tok/s. The test config matches the [256 GiB preset](configs/ds41-tp4-256gib.yaml) except that it also loads a locally measured expert-usage profile (`expert-profile`) and sets sampling defaults. The prefill number needs no environment variable: the layer-20 CED skip is on by default, and the preset's chunk and checkpoint interval are set so most prompt chunks skip. The log says which way it is: `radiance: deepseek41: the CED prefill skip is on`, or `... cannot engage at --max-num-batched-tokens`, and `RADIANCE_DS41_CED_SKIP=0` turns it off. See the [setup guide](DEEPSEEK41_RDNA4.md#wave-5-8-settings) for the interval's effect on follow-up turns.
+Each preset sets two paths you must edit before the server will start: `model:`, the `.rad` container, and `override-chat-template:`, the `deepseek41-1214-minja.jinja` file that sits beside the container in the [Hugging Face repo](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/main). The container carries no chat template of its own, so without that file `/v1/chat/completions` answers 501 with `no chat template in this container`. A path that does not exist is refused at boot instead, with `--override-chat-template <path>: cannot read the file`, and an empty file is refused the same way.
+
+### Upgrading from the Dec 15 build
+
+The plugin ABI is now **51** (`RAD_ABI_VERSION`, because a batch carries the checkpoint distance the prefill skip reads). Kernel and architecture plugins must be rebuilt with the engine from the same tree: a tree that mixes a new engine with libraries built against ABI 50 is refused at load, with `plugin ... was built against ABI version 50; this engine is version 51`. Environment variables you already set keep working, and the six DeepSeek-V4.1 speed settings plus the prefill skip are defaults in this build, so the only DeepSeek variable left to set by hand is `RADIANCE_DS41_CHAIN=1`, a speed setting rather than a requirement: the server starts without it. A build started with no variables before this update produced different output, because `QKV_MULTI` is now on and the two drafting settings (`COUPLE_QTEMP`, `DSPARK_CAND`) have new default values (see the speed settings below).
+
+### Presets in this release
+
+The nine presets fall into three groups, and the chunk size decides whether the skip can engage at all:
+
+- [TP4 / 256 GiB](configs/ds41-tp4-256gib.yaml): a 4,096-token prompt chunk over `checkpoint-interval: 8192`, with `prefix-resume: nearest`. One chunk in two skips, and a follow-up turn resumes from the last 8,192-token boundary or from the prompt's own tail snapshot.
+- [TP2 / 192 GiB](configs/ds41-tp2-192gib.yaml) and [TP4 / 128 GiB](configs/ds41-tp4-128gib.yaml): a 2,048-token chunk that leaves `checkpoint-interval` at the engine default of 2,048, so every chunk ends on a checkpoint boundary and the skip never engages. A follow-up resumes at the start of the conversation's last 2,048-token chunk (measured on both presets: 6,078- and 12,078-token follow-ups resumed at 4,096 and 10,240 on each). Both boot and pass the functional gates on the release build; neither is benchmarked for speed.
+- The other six: a 512- or 1,024-token chunk, below the 1,280 the skip needs, so it never engages there.
+
+A chunk skips only when at least 2,560 prompt tokens follow it and no checkpoint position sits within 2,560 tokens past its end, so `max-num-batched-tokens` decides whether a preset can skip at all, and `checkpoint-interval` decides how many chunks do and what a follow-up turn costs:
+
+| Prompt chunk | `checkpoint-interval` | Chunks that skip |
+|---:|---:|---|
+| 2,048 | 4,096 | none (the chunk before every checkpoint is inside the margin) |
+| 2,048 | 8,192 | 2 of 4 |
+| 4,096 | 8,192 | 1 of 2 |
+| 4,096 | 16,384 | 3 of 4 |
+| 8,192 | 32,768 | 3 of 4 |
+| 8,192 | 65,536 | 7 of 8, at the cost of a 32K follow-up re-reading the whole conversation (5.5 s measured against 0.47 s at 8,192) |
+
+An unset `checkpoint-interval` means 2,048, not "no checkpoints". The release gate compared the skip on and off at 2,048 / 8,192, 4,096 / 8,192, 4,096 / 10,000 and 4,096 / 16,384 — 44 cases, 6,852 generated tokens, all identical — all with `prefix-resume: nearest`; the other rows follow from the same distance rule and were not run.
+
+#### What a follow-up turn costs
+
+A prompt gets a resume point only once it is longer than one checkpoint interval, and then only at the last interval boundary or at a tail snapshot that sits at least a quarter interval past it (`Scheduler::tail_checkpoint` in `core/sched/scheduler.cpp`). A conversation shorter than the interval therefore has no resume point and every turn re-reads it from the start: at the shipped 8,192 that is anything under 8,192 tokens, and the gate measured a 12,078-token follow-up resuming at 11,984 (its tail snapshot) while a 26,078-token one resumed at 24,576 (the interval boundary; its remainder was under a quarter interval). At `checkpoint-interval: 16384` a 12,078-token follow-up re-read all of it with no cached tokens, and a 26,078-token one resumed at 25,984.
+
+#### Turning the skip on in a preset that cannot engage it
+
+Three lines, in this order, in the model's block:
+
+```yaml
+    max-num-batched-tokens: 2048      # or more, memory permitting; not measured on the small presets
+    checkpoint-interval: 8192         # or four times the chunk
+    prefix-resume: nearest
+```
+
+The third line is not optional. `prefix-resume` defaults to `exact` when a prefix cache is on, and in exact mode every position where a cold run starts a chunk is also a possible snapshot, so a chunk below 2,560 tokens can never skip whatever the interval says. `nearest` resumes at the closest checkpoint instead.
+
+Keep an interval four chunks wide with the largest chunk the preset's memory allows.
+
+#### A measured alternative for the TP4 / 256 GiB preset
+
+The table below comes from a different method than the BetterBench figures above it and is not comparable with them number for number: one request each, novel text, the page cache warmed by a discarded pass, same build and same four cards, Dec 16, 2026. Only the `checkpoint-interval` line changes between rows; the chunk stays 4,096.
+
+| `checkpoint-interval` | 15,698-token prompt | 31,378-token prompt | 62,738-token prompt |
+|---|---:|---:|---:|
+| skip off (`RADIANCE_DS41_CED_SKIP=0`) | 3,074 tok/s | 3,494 tok/s | 3,169 tok/s |
+| 8,192 (shipped) | 3,999 tok/s | 4,199 tok/s | 3,528 tok/s |
+| 16,384 | 5,024 tok/s | 5,785 tok/s | 4,524 tok/s |
+
+Changing that one line to `checkpoint-interval: 16384` buys about 25 to 38% more cold prefill, and the price is that a follow-up turn re-reads up to 16,384 tokens instead of up to 8,192. On text the server has not read before, the first pass is slower again, because the 103 GiB n-gram table is read from NVMe until the page cache holds the rows it needs: 2,741 / 2,897 / 2,662 tok/s on the very first pass at those three depths with the skip off.
+
+Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, one pass, seed 42, temperature 1.0, Dec 16, 2026; release gate of Dec 16, 2026, whose exactness cases are identical with the skip on and off): **115.7 tok/s** single-request decode (weighted task mix), **122 ms** time to first token (p50), and **3,558 / 4,151 / 3,894 tok/s** cold prefill at 16K, 32K and 64K (prompts of 11,834 / 23,613 / 47,056 tokens). The gate starts the [TP4 / 256 GiB preset](configs/ds41-tp4-256gib.yaml) with `RADIANCE_DS41_CHAIN=1` and no other variable, at the preset's 4,096-token chunk over `checkpoint-interval: 8192`, on a config that is the preset plus the `expert-profile` line enabled (the `ds41-1214-live-expert-profile-43l.json` file from the [Hugging Face repo](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD)), `vision-tower-placement: ram`, the chat template override and sampling defaults (`temperature: 1.0`, `top_p: 0.95`, `top_k: 20`). Enable the `expert-profile` line in your copy to reproduce these figures.
+
+These prefill figures are lower than the 5,752 tok/s quoted before this release, and the shape is why. That figure needed `RADIANCE_DS41_CED_SKIP=1` set by hand and a 65,536-token checkpoint interval, where seven prompt chunks in eight skip but a follow-up turn often re-reads the whole conversation. The shipped preset lets one chunk in two skip and, once a conversation is longer than one interval, resumes a follow-up from the last 8,192-token boundary or from the prompt's own tail snapshot — the gate's follow-up turns re-read 94 and 1,502 tokens. A build started with no settings read at about 3,300 tok/s cold before (what public users reported, and `RADIANCE_DS41_CED_SKIP=0` measured 3,144 to 3,449 tok/s on Dec 16 on other text), so the default path is faster than an unconfigured build, and the hand-tuned cold-read path is still there for anyone whose workload is long cold reads: set `checkpoint-interval: 65536`, and expect follow-ups under 64K to be slow: a 32K follow-up there re-read the whole conversation, 5.5 s against 0.47 s at 8,192.
+
+Decode is one run: measured 115.7 tok/s, against 105.3 tok/s for the December 15 build on its previous shape. On a fixed five-draft config the speed-defaults build measured 111.4 tok/s with `RADIANCE_DS41_CHAIN=1` and 99.1 without it (BetterBench, one pass each), so the start flag matters. The [setup guide](DEEPSEEK41_RDNA4.md#wave-5-8-settings) has the interval's effect on follow-up turns.
 
 ### Gate status
 
 - The strict RDNA4 ISA audit (`radisa`, zero-spill policy) passes with 0 spills and 0 findings across 948 kernels at the first release, `chain_scalar_audit --check` passes, and the CPU `radmath` tests pass (`scripts/ci/run_radmath_ci.sh`).
 - Wave 5-8 update (2026-12-15): the four kernel units changed since the first release (`libgeneric/gen_glm.hip`, `libr4d/r4d_ar_mhc_pcn.hip`, `libr4d/r4d_ds41_elem.hip`, `libr4d/r4d_ds41_sparse.hip`) pass strict `radisa` with 0 spills across 524 kernels, and `chain_scalar_audit --check` passes (241 chained kernels).
+- Dec 16 update: no kernel source (`.hip`) changed since the Wave 5-8 update, so the `radisa` result above stands. `chain_scalar_audit --check` was re-run on the rebuilt tree and passes (3,741 chained kernels, 0 findings). The unit suites pass, and 44 exactness cases at four shapes (2,048 / 8,192, 4,096 / 8,192, 4,096 / 10,000 and 4,096 / 16,384) — cold prompts from 1,000 to 64,000 tokens, 13 lengths around the skip margin, follow-up turns, a second request arriving mid-read; 200 generated tokens each, 6,852 in total — give identical text, tokens and logprobs with the prefill skip on and off. The fork's CPU test list passed in the release tree, 14 of 14.
 
 ### DeepSeek-V4.1 speed defaults
 
@@ -25,17 +87,28 @@ The DeepSeek-V4.1 plugin now defaults to the speed settings our TP4 gates measur
 RADIANCE_DS41_CHAIN=1 radiance --config configs/ds41-tp4-256gib.yaml
 ```
 
-`RADIANCE_DS41_CHAIN=1` is the one setting still set by hand because `libr4d`'s chain gate is process-wide and also changes other plugins served in the same process. It is worth 62.4 tok/s against 58.7 on TP4, one request, no drafting; with drafting on (fixed five drafts) it reads 111.4 tok/s against 99.1 without it. The other six settings need no environment variables:
+The six settings below need no environment variables:
 
-- `RADIANCE_DS41_STEP_TRIM=7` (off: `0`) trims step operations, identical bytes.
-- `RADIANCE_DS41_AR_PCN4=1` (off: `0`) fuses the four-rank all-reduce into post-collapse norm; TP4 only, identical bytes on exact wire.
-- `RADIANCE_DS41_DEDUP_Q=1` (off: `0`) reuses a projection's quantised activation for the next when recipes match, identical bytes.
-- `RADIANCE_DS41_QKV_MULTI=1` (off: `0`) fuses query and key/value projections for batches of at most 16 tokens.
-- `RADIANCE_DS41_COUPLE_QTEMP=0.95` (old value: `0.6`) sets the coupled DSpark draft sampling temperature; with drafting on, output can differ.
-- `RADIANCE_DS41_DSPARK_CAND=32` (old value: `16`) sets the DSpark Markov walk's candidate count; with drafting on, output can differ.
-- `RADIANCE_DS41_CHAIN=1` (off: `0` or unset) enables chained DS41 decode rows. It stays opt-in because the shared `libr4d` row gate would also change other plugins' launches.
+- `RADIANCE_DS41_CHAIN=1` (off: `0` or unset) enables chained DS41 decode rows. It stays opt-in because the shared `libr4d` row gate would also change other plugins' launches, and it is worth 62.4 tok/s against 58.7 on TP4, one request, no drafting; with drafting on (fixed five drafts) it reads 111.4 tok/s against 99.1 without it.
+- `RADIANCE_DS41_STEP_TRIM=7` (off: `0`) trims step operations; measured identical (all three switched off together, drafting off, 5 cases).
+- `RADIANCE_DS41_AR_PCN4=1` (off: `0`) fuses the four-rank all-reduce into post-collapse norm; TP4 only, measured identical (all three switched off together, drafting off, 5 cases).
+- `RADIANCE_DS41_DEDUP_Q=1` (off: `0`) reuses a projection's quantised activation for the next when recipes match; measured identical (all three switched off together, drafting off, 5 cases).
+- `RADIANCE_DS41_QKV_MULTI=1` (off: `0`) fuses query and key/value projections for batches of at most 16 tokens. **It changes output:** greedy runs diverged after 29 to 42 tokens in all 5 cases against the switch off, and the chosen-token logprob differed by up to 0.40 (mean 0.006 to 0.037) before the first differing token, because float accumulation order differs between the fused launch and the separate chained rows and the int8 activation quantisers amplify it. Every figure published for this container was measured with it on; a build started with no variables before this update ran the other path, so its output changes with this update, and we have no measurement that either path is closer to the original model.
+- `RADIANCE_DS41_COUPLE_QTEMP=0.95` (old value: `0.6`) sets the coupled DSpark draft sampling temperature; with drafting on, output can differ from the old default.
+- `RADIANCE_DS41_DSPARK_CAND=32` (old value: `16`) sets the DSpark Markov walk's candidate count; with drafting on, output can differ from the old default.
+
+Those two differences sit inside the drafter's proposal step. Every drafted token is still verified by the model, so the effect is a different distribution of accepted drafts, not an unchecked token: a run at a different temperature or candidate count can accept a different token where the top two candidates are nearly tied, in the same way speculative decoding differs from plain decoding at all.
 
 See the [setup guide](DEEPSEEK41_RDNA4.md#speed-settings) for details.
+
+### Known issues
+
+- **A follow-up turn re-reads from the last checkpoint.** `checkpoint-interval` bounds how far back a resumed turn has to recompute: the whole prompt above the last crossed checkpoint is re-read through every layer. With the shipped 4,096 over 8,192 that is at most two chunks; a 65,536 interval makes a 32K follow-up re-read the conversation (5.5 s there against 0.47 s at 8,192, measured on four R9700 cards).
+- **A conversation shorter than `checkpoint-interval` is re-read whole on every turn.** No resume point exists below one interval, so a chat under 8,192 tokens on the shipped TP4 / 256 preset re-reads from the start each turn, about 2 to 3 s at 8,000 tokens on this box. A snapshot at the end of the chat history, which removes the restriction, is in test.
+- **Builds before this update shipped presets without a chat template.** Those presets set no `override-chat-template`, and the container carries none, so `/v1/chat/completions` answered 501 with `no chat template in this container`. Add `override-chat-template: /models/deepseek41-1214-minja.jinja` under `model:` and put that file there, or set `--override-chat-template` on the command line.
+- **Only the TP4 / 256 GiB preset is measured in this release.** The other eight are the December 15 files, unchanged; all nine templates pass Radiance's config parser, but none of the eight was benchmarked on cards, and their memory fit is not guaranteed. All eight other presets ship with `num-speculative-tokens: 0` and no `expert-profile` line, which is a large part of why two-card users report 30-40 tok/s. A hand fix you can try today — **not yet measured by us** — keeps the preset's other settings and adds drafting and the profile: `num-speculative-tokens: 5`, `draft-coupling: on`, `draft-verify: traversal`, and `expert-profile: /models/ds41-1214-live-expert-profile-43l.json` (that file is in the [Hugging Face repo](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/main)). Measured presets for 1 to 4 cards follow.
+- **Prompts shorter than 6,656 tokens see no prefill gain at all.** The first chunk skips only when at least 2,560 tokens follow its end, so the floor is chunk + 2,560 — 6,656 tokens at the shipped 4,096 over 8,192. The general rule holds for any setting: a prompt must exceed its chunk size by 2,560 tokens before its first chunk can skip.
+- Speculative decoding is not bit-identical to plain decoding (below); set `num-speculative-tokens: 0` if you need bit-identical output.
 
 ## Upstream Radiance overview
 

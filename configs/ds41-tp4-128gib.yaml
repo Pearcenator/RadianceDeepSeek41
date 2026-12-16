@@ -11,6 +11,9 @@ memory:
 models:
   deepseek-v4.1-flash:
     model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # The chat template file sits beside the container in the Hugging Face repo; without it
+    # /v1/chat/completions answers 501 and this setting's path must exist at boot.
+    override-chat-template: /models/deepseek41-1214-minja.jinja
     preload: true
     tp: 4
     tp-wire: exact
@@ -21,11 +24,12 @@ models:
     weights-disk-tier: true
     max-model-len: 65536
     max-num-seqs: 2
-    # The CED prefill skip (on by default) cuts a prompt chunk after layer 20, which needs
-    # --max-num-batched-tokens of at least 1216 and a chunk that writes no checkpoint: four
-    # chunks an interval lets three of them skip, and a follow-up resumes at the nearest one.
+    # The layer-20 prefill skip (on by default) does not engage at this file's settings: the chunk is
+    # 2048 tokens and checkpoint-interval stays at the engine default of 2048, so every chunk ends on a
+    # checkpoint boundary and none skips. Follow-ups resume on a 2048-token grid, which is cheap. To
+    # engage it, raise checkpoint-interval to 8192 (or four times the chunk) and set
+    # prefix-resume: nearest, which exact resume would otherwise prevent on this chunk size.
     max-num-batched-tokens: 2048
-    checkpoint-interval: 8192
     kv-cache-dtype: fp8
     prefix-cache-mib: 256
     num-speculative-tokens: 0

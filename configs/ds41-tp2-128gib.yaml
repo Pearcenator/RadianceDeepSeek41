@@ -1,6 +1,13 @@
 # 2 x 32 GiB Radeon AI PRO R9700; 128 GiB installed host RAM.
 # Starting template, not a fit guarantee. Edit model path before starting.
 # See DEEPSEEK41_RDNA4.md for NVMe, pinning and smoke-test notes.
+# The layer-20 prefill skip is on by default, but it cannot engage at this file's chunk size:
+# the skip needs max-num-batched-tokens of 1280 or more, and the scheduler's lookahead is
+# twice the chunk. To engage it, raise the chunk first (memory permitting, not measured on
+# this preset), then set checkpoint-interval: 8192 or four times the chunk so most chunks end
+# away from a checkpoint, then prefix-resume: nearest - exact resume, the default when a
+# prefix cache is on, makes every chunk start a snapshot position and no chunk below 2560
+# tokens can skip. Never 65536 for chat: a follow-up then re-reads the whole conversation.
 server:
   host: 127.0.0.1
   port: 11438
@@ -11,6 +18,9 @@ memory:
 models:
   deepseek-v4.1-flash:
     model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # The chat template file sits beside the container in the Hugging Face repo; without it
+    # /v1/chat/completions answers 501 and this setting's path must exist at boot.
+    override-chat-template: /models/deepseek41-1214-minja.jinja
     preload: true
     tp: 2
     tp-wire: exact
@@ -21,11 +31,7 @@ models:
     weights-disk-tier: true
     max-model-len: 32768
     max-num-seqs: 1
-    # The CED prefill skip (on by default) cuts a prompt chunk after layer 20, which needs
-    # --max-num-batched-tokens of at least 1216 and a chunk that writes no checkpoint: four
-    # chunks an interval lets three of them skip, and a follow-up resumes at the nearest one.
-    max-num-batched-tokens: 2048
-    checkpoint-interval: 8192
+    max-num-batched-tokens: 1024
     kv-cache-dtype: fp8
     prefix-cache-mib: 256
     num-speculative-tokens: 0

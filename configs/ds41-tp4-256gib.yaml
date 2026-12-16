@@ -1,8 +1,15 @@
 # 4 x 32 GiB Radeon AI PRO R9700; 256 GiB installed host RAM.
 # Starting template, not a fit guarantee. Edit model path before starting.
 # See DEEPSEEK41_RDNA4.md for NVMe, pinning and smoke-test notes.
-# Start the server with RADIANCE_DS41_CED_SKIP=1 in its environment (lossless prefill skip;
-# it engages only on prompt chunks that write no checkpoint, hence checkpoint-interval 65536).
+# Start the server with RADIANCE_DS41_CHAIN=1. The lossless layer-20 prefill skip needs no
+# environment variable: it is on unless RADIANCE_DS41_CED_SKIP=0. At this file's 4096-token
+# chunk and 8192-token checkpoint interval one chunk in two skips (the chunk that ends on a
+# checkpoint runs every layer), and a follow-up turn resumes from the last boundary, so it
+# re-reads at most 8192 tokens - once the conversation is longer than 8192 tokens; shorter ones
+# have no resume point and are re-read whole each turn. A wider interval reads long cold prompts faster and makes
+# every follow-up slower; 4096 with 16384 skips three chunks in four and re-reads up to
+# 16384, which is the most to try on this size. Never 65536 for chat: a follow-up then
+# resumes from a boundary 64K back and re-reads the whole conversation.
 server:
   host: 127.0.0.1
   port: 11438
@@ -13,6 +20,9 @@ memory:
 models:
   deepseek-v4.1-flash:
     model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
+    # The chat template file sits beside the container in the Hugging Face repo; without it
+    # /v1/chat/completions answers 501 and this setting's path must exist at boot.
+    override-chat-template: /models/deepseek41-1214-minja.jinja
     preload: true
     tp: 4
     tp-wire: exact
@@ -23,15 +33,15 @@ models:
     weights-disk-tier: false
     max-model-len: 400000
     max-num-seqs: 16
-    max-num-batched-tokens: 8192
+    max-num-batched-tokens: 4096
     kv-cache-dtype: fp8
     draft-expert-placement: auto
-    checkpoint-interval: 65536
+    checkpoint-interval: 8192
     checkpoint-draft-window: true
     prefill-span: 4
     prefill-span-min: 0
     prefill-span-first: on
-    busy-prefill-chunk: 8192
+    busy-prefill-chunk: 4096
     prefill-span-pass: step
     prefix-cache-mib: 8192
     prefix-cache-ttl: 0
@@ -45,5 +55,5 @@ models:
     draft-depth-min: 3
     draft-depth-max: 3
     # Supply a matching expert profile before comparing to the Wave 4 benchmark.
-    # expert-profile: /models/ds41-expert-profile.json
+    # expert-profile: /models/ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245

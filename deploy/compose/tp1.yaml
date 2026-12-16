@@ -40,8 +40,11 @@ services:
     # starts.
     environment:
       RADIANCE_API_KEY: ${RADIANCE_API_KEY:?set RADIANCE_API_KEY in .env}
-      # DeepSeek-V4.1 chaining: opt-in because the libr4d chain gate is process-wide.
-      RADIANCE_DS41_CHAIN: "${RADIANCE_DS41_CHAIN:-1}"
+      # DeepSeek-V4.1 chaining is off unless RADIANCE_DS41_CHAIN is set. Set it to 1 in .env when
+      # this server serves DeepSeek-V4.1 (111.4 against 99.1 tok/s with drafting on); leave it unset
+      # on a server that also serves other models if you want their launches unchanged, because
+      # libr4d's chain gate is process-wide.
+      RADIANCE_DS41_CHAIN: "${RADIANCE_DS41_CHAIN:-}"
       # The card the fleet runs on, by index.
       ROCR_VISIBLE_DEVICES: "${RADIANCE_GPU:-0}"
     # Docker's default seccomp profile refuses io_uring (used for the n-gram table's reads from the

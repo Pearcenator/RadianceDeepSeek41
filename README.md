@@ -10,7 +10,7 @@ This branch packages the DeepSeek-V4.1-Flash-1214 RDNA4 engine patch with exampl
 
 Use the [RDNA4 setup guide](DEEPSEEK41_RDNA4.md) and [model download](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD). The low-RAM configs are parser-checked starting points, not benchmarked fit claims.
 
-Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, Dec 15, 2026): 105.3 tok/s single-request decode (weighted task mix), 133 ms time to first token, and 5,752 tok/s cold prefill at the 64K depth (8.2 s to first token on a 47,000-token prompt, down from 14.8 s). Aggregate throughput at 1 / 4 / 8 / 16 concurrent requests: 83.0 / 141.5 / 174.6 / 194.4 tok/s. The test config matches the [256 GiB preset](configs/ds41-tp4-256gib.yaml) except that it also loads a locally measured expert-usage profile (`expert-profile`) and sets sampling defaults. Start the server with `RADIANCE_DS41_CED_SKIP=1` to get the prefill number; see the [setup guide](DEEPSEEK41_RDNA4.md#wave-5-8-settings).
+Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.6.1, Dec 15, 2026): 105.3 tok/s single-request decode (weighted task mix), 133 ms time to first token, and 5,752 tok/s cold prefill at the 64K depth (8.2 s to first token on a 47,000-token prompt, down from 14.8 s). Aggregate throughput at 1 / 4 / 8 / 16 concurrent requests: 83.0 / 141.5 / 174.6 / 194.4 tok/s. The test config matches the [256 GiB preset](configs/ds41-tp4-256gib.yaml) except that it also loads a locally measured expert-usage profile (`expert-profile`) and sets sampling defaults. The prefill number needs no environment variable: the layer-20 CED skip is on by default, and the preset's chunk and checkpoint interval are set so most prompt chunks skip. The log says which way it is: `radiance: deepseek41: the CED prefill skip is on`, or `... cannot engage at --max-num-batched-tokens`, and `RADIANCE_DS41_CED_SKIP=0` turns it off. See the [setup guide](DEEPSEEK41_RDNA4.md#wave-5-8-settings) for the interval's effect on follow-up turns.
 
 ### Gate status
 
@@ -176,7 +176,7 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
 | [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
-| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 50) |
+| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 51) |
 | [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout and build conventions |
 | [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
 | [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries and running `rad-kbench` verification/benchmarks |

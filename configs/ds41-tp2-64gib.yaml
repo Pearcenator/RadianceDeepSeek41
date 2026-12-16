@@ -21,7 +21,11 @@ models:
     weights-disk-tier: true
     max-model-len: 8192
     max-num-seqs: 1
-    max-num-batched-tokens: 512
+    # The CED prefill skip (on by default) cuts a prompt chunk after layer 20, which needs
+    # --max-num-batched-tokens of at least 1216 and a chunk that writes no checkpoint: four
+    # chunks an interval lets three of them skip, and a follow-up resumes at the nearest one.
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 4096
     kv-cache-dtype: fp8
     prefix-cache-mib: 256
     num-speculative-tokens: 0

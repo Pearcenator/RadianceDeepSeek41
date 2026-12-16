@@ -36,6 +36,7 @@
 #include <arch/rad_block_vit.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2682,6 +2683,43 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 }
 
 /* ------------------------------------------------------------------ declare */
+/* The CED prefill skip's two switches, read here so declare() can say which way they point and the
+ * step can honour them. See the comment over ced_skip_after_layer for what the skip is. */
+static bool ced_skip_enabled() {
+    const char* s = std::getenv("RADIANCE_DS41_CED_SKIP");
+    return !(s && s[0] == '0' && s[1] == '\0');
+}
+
+/* The layer the skip cuts after: the last layer that writes a global compressed/index KV, or -1
+ * when this model has none (nothing below it covers a chunk's tail). */
+static int ced_skip_layer(const Cfg& c) {
+    int max_src = -1;
+    for (int64_t s : c.kv_src)
+        if ((int)s > max_src) max_src = (int)s;
+    if (max_src < 0 || max_src + 1 >= c.n_layer) return -1;
+    /* An Engram layer above it reads n-gram tables the skip would leave unwritten. */
+    for (int64_t p : c.ple)
+        if (p > max_src) return -1;
+    return max_src;
+}
+
+/* The prompt tokens a chunk must have after it for the skip to be exact, and the tokens of the chain
+ * a snapshot or a logits row needs behind it.
+ *
+ * A query at row t reads the sliding window's keys over [t - window, t] (drf.window = window + 1,
+ * deepseek41.cpp:2672), so each layer above the source costs one window per row it carries. A
+ * snapshot at P carries layer n_layer-1's window rows over [P-128, P), and the last row's logits read
+ * layer n_layer-1's input at n-1, one row past the window: after the chunk that started at s ran
+ * layers 0..`after`, the missing chain is (n_layer - 1 - after) windows plus that one row, so
+ * (n_layer - after) windows covers it with a spare window for the quantum the tail snapshot snaps to.
+ * `after` is the last layer the chunks below a snapshot run, which is the KV source layer. */
+static int64_t ced_skip_margin(const Cfg& c, int after) {
+    bool replay = false;
+    if (const char* s = std::getenv("RADIANCE_DS41_CED_REPLAY"))
+        if (!std::strcmp(s, "1")) replay = true;
+    return replay ? c.window : (c.n_layer - after) * c.window;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS)
         return RAD_E_INVAL;
@@ -2985,6 +3023,46 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (g.world > 1 && m.ne_rank * g.world != c.n_expert)
         rad_note(b, "routed experts split unevenly (expert-split): rank %d holds %lld of %lld a layer, from %lld",
                  g.rank, (long long)m.ne_rank, (long long)c.n_expert, (long long)m.ne_base);
+    /* The CED prefill skip's state at startup, in the log and on the graph's notes: on unless the
+     * deployment set RADIANCE_DS41_CED_SKIP=0, and -- where the shapes rule it out -- why it can
+     * never engage, since that is the difference between the README's prefill and a third of it. */
+    {
+        const bool on = ced_skip_enabled();
+        const int after = ced_skip_layer(c);
+        const int64_t margin = after >= 0 ? ced_skip_margin(c, after) : 0;
+        /* RadBatch::n_ahead holds core/sched/batch.cpp's k_ahead_chunks steps of the following
+         * prompt, so this is the most lookahead any chunk of this deployment can see. */
+        const int64_t ahead = 2 * ctx->max_tok;
+        const bool starved = on && after >= 0 && ahead < margin;
+        rad_note(b, "CED prefill skip %s: a prompt chunk runs layers 0..%d and stops, when at least "
+                    "%lld tokens of the prompt follow it%s",
+                 on ? "on" : "off (RADIANCE_DS41_CED_SKIP=0)", after, (long long)margin,
+                 starved ? ": never at this --max-num-batched-tokens (its lookahead is below that)" : "");
+        if (!ctx->shape_probe && ctx->rank == 0) {
+            if (after < 0)
+                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is off: this model has no "
+                                "layer whose KV covers a prompt chunk's tail\n");
+            else if (!on)
+                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is off "
+                                "(RADIANCE_DS41_CED_SKIP=0): cold prefill runs every layer, about half "
+                                "the speed of the default\n");
+            else if (starved)
+                fprintf(stderr,
+                        "radiance: deepseek41: the CED prefill skip cannot engage at "
+                        "--max-num-batched-tokens %lld: a prompt chunk needs %lld tokens of prompt "
+                        "after it, and the lookahead is at most %lld; set --max-num-batched-tokens to "
+                        "%lld or more\n",
+                        (long long)ctx->max_tok, (long long)margin, (long long)ahead,
+                        (long long)((margin + 1) / 2));
+            else
+                fprintf(stderr, "radiance: deepseek41: the CED prefill skip is on: a prompt chunk runs "
+                                "layers 0..%d and stops when at least %lld tokens of prompt follow it "
+                                "(RADIANCE_DS41_CED_SKIP=0 turns it off); a chunk that writes a "
+                                "checkpoint runs every layer, and so do the chunks in the %lld tokens "
+                                "below one\n",
+                        after, (long long)margin, (long long)margin);
+        }
+    }
     return RAD_OK;
 }
 
@@ -2993,30 +3071,64 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * In DeepSeek-V4.1, every global compressed KV cache and index-K cache is written at or below
  * max(kv_src) (layer 20); layers above it write only the 128-token sliding window and DSpark taps.
  * On a single-sequence non-final prefill chunk with no logits and no checkpoint snapshot, exiting
- * right after max(kv_src)'s KV/index-K write skips ~49% of layers (L20 attn+MoE and L21..39):
- *   - opt-in via RADIANCE_DS41_CED_SKIP=1 (default off so stock prefill path remains unchanged on
- *     the same image unless explicitly enabled for A/B).
- *   - RADIANCE_DS41_CED_REPLAY=0 (default when CED_SKIP=1): requires n_ahead >=
- *     (n_layer - max_kv_src - 1) * window (2432 tokens on 40-layer DS4.1), 100% bit-exact (0.0000 KLD).
+ * right after max(kv_src)'s KV/index-K write skips ~49% of layers (L20 attn+MoE and L21..39).
+ *   - On unless RADIANCE_DS41_CED_SKIP=0 (the A/B escape hatch: a deployment that sets it to 0 gets
+ *     the stock prompt path back on the same image).
+ *   - RADIANCE_DS41_CED_REPLAY=0 (default): requires n_ahead >=
+ *     (n_layer - max_kv_src) * window (2560 tokens on 40-layer DS4.1: nineteen windows of 128 for the
+ *     chain behind a window row plus one spare window), 100% bit-exact (0.0000 KLD).
  *   - RADIANCE_DS41_CED_REPLAY=1: requires n_ahead >= window (128 tokens), matching DeepSeek-V4.1
- *     §3.2.2 Decoder SWA Bounded Replay. */
+ *     §3.2.2 Decoder SWA Bounded Replay.
+ * A chunk is also skipped only when at least `margin` tokens of the prompt follow it, so the prompt's
+ * last `margin` tokens -- including the tail snapshot the next turn resumes from -- always run
+ * through all n_layer layers; and only when `RadBatch::ckpt_next` says no snapshot of this sequence
+ * lies within `margin` tokens past the chunk's end, so the chunk that writes a snapshot -- wherever
+ * the scheduler puts it, on the interval grid or not, in a resumed turn or after a chunk another
+ * sequence shortened -- carries the whole window chain its snapshot needs. A chunk that writes a
+ * checkpoint itself runs every layer as well. The lookahead n_ahead is bounded by
+ * core/sched/batch.cpp's k_ahead_chunks (2) x max-num-batched-tokens, so a deployment below
+ * max-num-batched-tokens 1280 can never engage the skip; declare() says so at startup. */
 static int ced_skip_after_layer(const Cfg& c, const RadBatch* batch) {
-    const char* s = std::getenv("RADIANCE_DS41_CED_SKIP");
-    if (!s || std::strcmp(s, "1") != 0) return -1;
+    if (!ced_skip_enabled()) return -1;
     if (!batch || batch->phase != RAD_PHASE_PREFILL || batch->n_seq != 1 || batch->n_tok <= 16 ||
-        batch->n_out != 0 || batch->n_checkpoints != 0 || batch->ckpt_cut > 0)
+        batch->n_out != 0)
         return -1;
-    int max_src = -1;
-    for (int64_t s : c.kv_src)
-        if ((int)s > max_src) max_src = (int)s;
-    if (max_src < 0 || max_src + 1 >= c.n_layer) return -1;
-    for (int64_t p : c.ple)
-        if (p > max_src) return -1;
-    bool replay = false;
-    if (const char* s = std::getenv("RADIANCE_DS41_CED_REPLAY"))
-        if (!std::strcmp(s, "1")) replay = true;
-    const int64_t margin = replay ? c.window : (c.n_layer - max_src - 1) * c.window;
-    return batch->n_ahead >= margin ? max_src : -1;
+    /* A chunk that writes a checkpoint runs every layer: the snapshot carries the window pages
+     * behind it, which only a chunk of this run writes. */
+    if (batch->n_checkpoints != 0 || batch->ckpt_cut > 0) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            fprintf(stderr, "radiance: deepseek41: the CED skip is not taken on a chunk that writes a "
+                            "checkpoint; --checkpoint-interval above the chunk width lets the chunks "
+                            "between two checkpoints skip\n");
+        return -1;
+    }
+    const int max_src = ced_skip_layer(c);
+    if (max_src < 0) return -1;
+    const int64_t margin = ced_skip_margin(c, max_src);
+    if (batch->n_ahead < margin) return -1;
+    /* A snapshot carries the window rows behind its position, and those rows are exact only when
+     * the chunk that writes the snapshot began at least `margin` tokens earlier: layer L's window
+     * at a row is built from layer L's window over the rows before it, so a chunk that skipped
+     * leaves a hole `(L - max_src) * window` deep, one layer deeper per layer. RadBatch::ckpt_next
+     * is the distance to the nearest position at which this sequence could write one; 0 means the
+     * core cannot say, and anything under the margin means the chunk runs every layer. */
+    if (batch->ckpt_next >= 0 && batch->ckpt_next < margin) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            fprintf(stderr, "radiance: deepseek41: the CED skip stands down while a checkpoint is %lld "
+                            "tokens away: a snapshot needs the %lld tokens behind it computed by "
+                            "chunks that ran every layer (--checkpoint-interval wider than the "
+                            "chunk, and a multiple of it, keeps most chunks skipping)\n",
+                    (long long)batch->ckpt_next, (long long)margin);
+        return -1;
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        fprintf(stderr, "radiance: deepseek41: the CED skip engaged: %lld-token prompt chunks run "
+                        "layers 0..%d only, with at least %lld tokens of prompt behind them\n",
+                (long long)batch->n_tok, max_src, (long long)batch->n_ahead);
+    return max_src;
 }
 
 /* The drafter's context pass (draft_pass < 0): the trunk step's rows, in order. */
@@ -3411,7 +3523,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
         /* Under a CED skip too: the context pass's batch carries no n_ahead, so its recording key
          * cannot tell a skipped chunk from a full one, and it must issue the same span either
          * way. The rows it then stores from taps the skip left unwritten lie in the chunk's last
-         * window + 32 positions, with >= (n_layer - max_kv_src - 1) * window prompt tokens still to
+         * window + 32 positions, with >= (n_layer - max_kv_src) * window prompt tokens still to
          * come before any draft reads the drafter's window: never read, as the trunk's own
          * skipped window KV. */
         dsp_context_span(c, batch, &tap_r0, &tap_rn);

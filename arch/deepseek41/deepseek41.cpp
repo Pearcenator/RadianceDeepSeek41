@@ -1159,18 +1159,72 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
     }
     std::vector<float> share((size_t)c.n_expert);
     bool any = false;
+    /* RADIANCE_DS41_EP_BALANCE=1 (EPLB-lite): a single-rate layer with an --expert-profile deals
+     * its experts by load instead of keeping the contiguous blocks, so each rank's summed share
+     * is as even as whole experts allow (DeepInfer's EPLB without replicas). Routing selects the
+     * same experts; only the rank that computes each one moves, so the all-reduce adds different
+     * partial sums: prove it with the probe compare before calling it lossless. */
+    bool balance_env = false;
+    if (const char* s = std::getenv("RADIANCE_DS41_EP_BALANCE")) balance_env = !std::strcmp(s, "1");
+    double lb_before = 0.0, lb_after = 0.0;
+    int lb_layers = 0;
     for (int l = 0; l < (int)c.n_layer; ++l) {
         std::vector<int> rate((size_t)c.n_expert, 0);
         DS_TRY(MoeQ::rate_groups(b, nm, l, c.n_expert, &rate));
         size_t n_rate = 0;
         for (int t : rate) n_rate = std::max(n_rate, (size_t)t + 1);
-        if (n_rate < 2 && (world < 2 || g.attn_world >= world)) continue;
+        const bool balance = balance_env && n_rate < 2 && world >= 2 && g.attn_world >= world;
+        if (n_rate < 2 && (world < 2 || g.attn_world >= world) && !balance) continue;
         /* At TP1 without attention-free ranks MoeQ::declare's own relabel handles multi-rate. */
         if (world < 2) continue;
         const int st = rad_expert_profile(b, l, share.data(), (int)c.n_expert);
         if (st == RAD_E_NOTFOUND && n_rate < 2) continue;
         if (st < 0 && st != RAD_E_NOTFOUND) return st;
         if (st == RAD_E_NOTFOUND) std::fill(share.begin(), share.end(), 0.0f);
+        if (balance) {
+            /* Longest-processing-time dealing: hottest first, each to the least-loaded rank that
+             * still has room for its split count. Within a rank the experts keep checkpoint order. */
+            std::vector<int32_t> by_heat((size_t)c.n_expert);
+            for (int32_t e = 0; e < (int32_t)c.n_expert; ++e) by_heat[(size_t)e] = e;
+            std::stable_sort(by_heat.begin(), by_heat.end(), [&](int32_t a, int32_t d) {
+                return share[(size_t)a] > share[(size_t)d];
+            });
+            std::vector<std::vector<int32_t>> held((size_t)world);
+            std::vector<double> load((size_t)world, 0.0);
+            for (int32_t e : by_heat) {
+                int pick = -1;
+                for (int r = 0; r < world; ++r) {
+                    if ((int64_t)held[(size_t)r].size() >= count[(size_t)r]) continue;
+                    if (pick < 0 || load[(size_t)r] < load[(size_t)pick]) pick = r;
+                }
+                if (pick < 0) return RAD_E_INVAL;
+                held[(size_t)pick].push_back(e);
+                load[(size_t)pick] += share[(size_t)e];
+            }
+            double tot = 0.0, mx_new = 0.0, mx_old = 0.0;
+            for (int r = 0; r < world; ++r) {
+                std::sort(held[(size_t)r].begin(), held[(size_t)r].end());
+                tot += load[(size_t)r];
+                mx_new = std::max(mx_new, load[(size_t)r]);
+                double old = 0.0;
+                for (int64_t e = base[(size_t)r]; e < base[(size_t)r] + count[(size_t)r]; ++e)
+                    old += share[(size_t)e];
+                mx_old = std::max(mx_old, old);
+            }
+            if (tot > 0.0) {
+                lb_before += mx_old * world / tot;
+                lb_after += mx_new * world / tot;
+                ++lb_layers;
+            }
+            if (m.ep_order.empty()) m.ep_order.assign((size_t)c.n_layer, {});
+            std::vector<int32_t>& o = m.ep_order[(size_t)l];
+            o.assign((size_t)c.n_expert, -1);
+            for (int r = 0; r < world; ++r)
+                for (size_t i = 0; i < held[(size_t)r].size(); ++i)
+                    o[(size_t)(base[(size_t)r] + (int64_t)i)] = held[(size_t)r][i];
+            any = true;
+            continue;
+        }
         std::vector<double> tsum(n_rate, 0.0);
         for (int32_t e = 0; e < (int32_t)c.n_expert; ++e)
             tsum[(size_t)rate[(size_t)e]] += share[(size_t)e];
@@ -1221,6 +1275,10 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
                 o[(size_t)(base[(size_t)r] + (int64_t)i)] = held[(size_t)r][i];
         any = true;
     }
+    if (lb_layers > 0 && m.g.rank == 0)
+        fprintf(stderr, "radiance: deepseek41: ep balance on %d layers, profile moe_lb %.3f -> %.3f "
+                        "(slowest rank / mean)\n",
+                lb_layers, lb_before / lb_layers, lb_after / lb_layers);
     if (!any) m.ep_order.clear();
     return RAD_OK;
 }
@@ -3523,13 +3581,32 @@ static void step(RadCtx* x, const RadBatch* batch) {
                         RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, Dn),
                         praw(batch->ctx_lens, RAD_I32, Dn),
                         praw(batch->num_accepted, RAD_I32, Dn), brows(L.ids, DT), RAD_NONE);
-        if (P > 0)
-            RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
-                        praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
-                        RAD_W(L.e_vsz), RAD_W(L.e_off),
-                        praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
-                        praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
-                        RAD_NONE);
+        if (P > 0) {
+            /* A checkpoint inside the step (RadBatch::ckpt_cut): this token history is state the
+             * rows past the cut continue from, so it is written in two pieces with the layer's
+             * snapshot between them, each piece exactly what a chunk of those rows hashes
+             * (rad_block_ple.h's ids() splits the same way). ckpt_cu holds the pieces' absolute
+             * row offsets, so the token and ids operands stay at their base, and the piece after
+             * the cut reads the history the piece before it wrote. */
+            const int64_t ck = batch->ckpt_cut;
+            if (P == 1 && Dn == 0 && ck > 0 && ck < T && batch->ckpt_cu) {
+                for (int64_t p = 0; p < 2; ++p) {
+                    const int64_t r0 = p == 0 ? 0 : ck, n = p == 0 ? ck : T - ck;
+                    RAD_ISSUE_N(x, L.e_ids, n, brows(m.ctok, T), kv_cache(m.tok, l),
+                                praw(batch->ckpt_cu + p, RAD_I32, 2), RAD_W(L.e_mult),
+                                RAD_W(L.e_vsz), RAD_W(L.e_off), praw(tk_idx, RAD_I32, 1),
+                                praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1),
+                                RAD_NONE, brows(L.ids, T), RAD_NONE);
+                    if (p == 0) rad_ckpt_snap(x, m.tok, l);
+                }
+            } else
+                RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
+                            praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
+                            RAD_W(L.e_vsz), RAD_W(L.e_off),
+                            praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
+                            praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
+                            RAD_NONE);
+        }
     }
 
     const int ced_skip_after = ced_skip_after_layer(c, batch);
@@ -3776,7 +3853,24 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src) RAD_ISSUE_N(x, L.l_st, rows, brows(m.lat, rows), page, kv_cache(m.comp[r], l));
             };
             const auto c_tail = [&] {
-                if (ctail && L.c_tail)
+                if (!ctail || !L.c_tail) return;
+                /* A checkpoint inside the step (RadBatch::ckpt_cut): the compressor's tail ring is
+                 * the state the rows past the cut continue from, so the store is issued in two
+                 * pieces with the snapshot between them. Each piece writes its own last `ring`
+                 * rows, which is what a chunk of those rows writes: the piece after the cut
+                 * rewrites the ring rows the piece before it wrote whose slots its own rows reach
+                 * (they hold the same tokens, one ring further on), so the state after the whole
+                 * chunk is the state one unsplit store leaves. Only the last cold prefill chunk
+                 * is cut (batch.cpp), so the cut divides one sequence's rows. */
+                const int64_t ck = batch->ckpt_cut;
+                if (S == 1 && ck > 0 && ck < T && batch->ckpt_cu) {
+                    for (int64_t p = 0; p < 2; ++p) {
+                        const int64_t n = p == 0 ? ck : T - ck;
+                        RAD_ISSUE_N(x, L.c_tail, n, brows(m.kvs, T), pos, praw(batch->ckpt_cu + p, RAD_I32, 2),
+                                    kv_cache(m.tail[r], l), praw2(tb->state_index, RAD_I32, 1, tpitch));
+                        if (p == 0) rad_ckpt_snap(x, m.tail[r], l);
+                    }
+                } else
                     RAD_ISSUE_N(x, L.c_tail, T, brows(m.kvs, T), pos, cu, kv_cache(m.tail[r], l),
                                 praw2(tb->state_index, RAD_I32, S, tpitch));
             };
@@ -4043,6 +4137,13 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * moe_scatter_i32, moe_scatter_inv_i32 and token_map_i32, which other plugins that chain
      * always issue too, and the row flag is process-wide from plugin load; flipping the default
      * here would change those plugins' launches in a shared process. */
+    /* A chat history snapshot lands inside the prompt's last cold prefill chunk rather than at a
+     * chunk's end (Scheduler::history_checkpoint), so the engine needs the linear state at a row
+     * inside a step: this plugin writes its two stateful groups -- the Engram token history
+     * (kv_engram_tokens, a conv group) and each compressor tail ring (kv_comp_tail_r*, linear) --
+     * in two pieces with rad_ckpt_snap between them when RadBatch::ckpt_cut is set, and leaves
+     * them unsplit otherwise. */
+    out->ckpt_snap_ok = 1;
     if (const char* s = std::getenv("RADIANCE_DS41_CHAIN"))
         if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;

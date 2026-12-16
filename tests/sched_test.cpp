@@ -755,9 +755,11 @@ TEST(prefill_chunks_split_where_the_request_asks_for_a_checkpoint) {
     CHECK_EQ(ck, 128);
 }
 
-/* Where a chat prompt's history ends (Request::history_end), on the quantum below it: the point
- * the next turn parts from this prompt. It takes the tail snapshot's place, which lies past it in
- * the generation prompt, and stands beside a request's own checkpoint rather than in its place. */
+/* Where a chat prompt's history ends (Request::history_end), past the first interval, on the quantum
+ * below it: the point the next turn parts from this prompt. It takes the tail snapshot's place,
+ * which lies past it in the generation prompt, and stands beside a request's own checkpoint rather
+ * than in its place. Under the first interval the history's end marks a position inside the last
+ * chunk instead and cuts nothing (below). */
 TEST(a_chat_prompt_snapshots_where_its_history_ends) {
     Fixture f;                            /* interval 256, quantum 64, budget 512 */
     CHECK_OK(f.start());
@@ -816,9 +818,10 @@ TEST(a_chat_prompt_snapshots_where_its_history_ends) {
     CHECK_EQ(ck, -1);
 }
 
-/* The history's end follows the tail's rule (tail_checkpoint): a prompt inside the first interval
- * takes no snapshot slot, nor one whose history ends less than a quarter interval past the
- * interval snapshot below; and either way no tail snapshot is taken past the history. */
+/* The history's end follows the tail's rule (tail_checkpoint) past the first interval: a prompt
+ * inside the first interval takes no snapshot slot (history_checkpoint's floor is the exception,
+ * below), nor one whose history ends less than a quarter interval past the interval snapshot
+ * below; and either way no tail snapshot is taken past the history. */
 TEST(a_history_end_snapshot_follows_the_tail_rule) {
     Fixture f;                            /* interval 256, quantum 64 */
     CHECK_OK(f.start());
@@ -849,6 +852,206 @@ TEST(a_history_end_snapshot_follows_the_tail_rule) {
     r.history_end = 2310;
     CHECK_EQ(g.sch.plan_chunk(2048, 2400, 2048, &ck, 0, &r), 256);
     CHECK_EQ(ck, 2304);
+}
+
+/* A chat prompt inside the first checkpoint interval takes its history snapshot inside its last
+ * cold prefill chunk, at the quantum below the history's end: the chunk runs on past it and the
+ * plugin writes the state it has at that row (RadBatch::ckpt_cut, rad_ckpt_snap), so a cold
+ * prefill of the same prompt keeps its chunks, its steps and its output. That is what makes the
+ * mark need in-step support (ckpt_inside_: RadArchProbe::ckpt_snap_ok with a checkpoint stage
+ * open): with no way to snapshot mid-step the prompt takes no snapshot at all, rather than a cut.
+ * DeepSeek-V4.1's DS41 has linear state beside a window on the same snapshot slot, so
+ * geometry.window_ckpt is false and no window rule covers it; such a prompt wrote no checkpoint
+ * (checkpoints_written=0, hit_cuts.no_snapshot=181) and every follow-up re-prefilled all 26,006
+ * shared tokens. */
+TEST(a_chat_prompt_under_the_first_interval_snapshots_inside_its_last_chunk) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/8192, /*max_ctx=*/65536);
+    f.cfg.checkpoint_interval = 65536;   /* quantum 64 */
+    CHECK_OK(f.start());
+    f.sch.set_ckpt_inside(true);
+    Request r;
+    int64_t ck = -1;
+
+    /* The chunk ends and the marks a whole prompt's plan takes, with and without a request. */
+    auto shape = [&](int64_t target, const Request* req) {
+        std::vector<int64_t> ends, marks;
+        for (int64_t n = 0; n < target; ) {
+            int64_t c = -1;
+            const int64_t w = f.sch.plan_chunk(n, target, 8192, &c, 0, req);
+            if (w <= 0) break;
+            n += w;
+            ends.push_back(n);
+            if (c > 0) marks.push_back(c);
+        }
+        return std::make_pair(ends, marks);
+    };
+
+    /* p16k: 12975 tokens with the history to 12960. The position is 12928 (12960 rounded down to
+     * the quantum), inside the last chunk [8192, 12975): it is marked there and the chunk keeps its
+     * 4783 rows. */
+    r.history_end = 12960;
+    CHECK_EQ(f.sch.plan_chunk(0, 12975, 8192, &ck, 0, &r), 8192);
+    CHECK_EQ(ck, -1);
+    CHECK_EQ(f.sch.plan_chunk(8192, 12975, 8192, &ck, 0, &r), 4783);
+    CHECK_EQ(ck, 12928);
+
+    /* The same plan without the history's end has the same chunks and no mark: what the history
+     * adds is the mark, never a chunk boundary or a step. */
+    {
+        const auto with = shape(12975, &r);
+        const auto without = shape(12975, nullptr);
+        const std::vector<int64_t> ends = { 8192, 12975 };
+        const std::vector<int64_t> marks = { 12928 };
+        CHECK(with.first == ends);
+        CHECK(with.second == marks);
+        CHECK(without.first == ends);
+        CHECK(without.second.empty());
+    }
+
+    /* p32k: 25899 tokens with the history to 25888 -> 25856, inside the last chunk
+     * [24576, 25899). The three chunks before it mark nothing, since an earlier chunk may be
+     * CED-skipped, and the last one's length is the cold run's. */
+    r.history_end = 25888;
+    {
+        const auto with = shape(25899, &r);
+        const auto without = shape(25899, nullptr);
+        const std::vector<int64_t> ends = { 8192, 16384, 24576, 25899 };
+        const std::vector<int64_t> marks = { 25856 };
+        CHECK(with.first == ends);
+        CHECK(with.second == marks);
+        CHECK(without.first == ends);
+        CHECK(without.second.empty());
+    }
+
+    /* p60k: 48514 tokens with the history to 48512 -> 48512, inside [40960, 48514). */
+    r.history_end = 48512;
+    {
+        const auto with = shape(48514, &r);
+        const std::vector<int64_t> ends = { 8192, 16384, 24576, 32768, 40960, 48514 };
+        const std::vector<int64_t> marks = { 48512 };
+        CHECK(with.first == ends);
+        CHECK(with.second == marks);
+    }
+
+    /* A position in an earlier chunk marks nothing, even with the support: 12928 lies inside
+     * [8192, 16384) of a 20000-token prompt, so the prompt takes no snapshot at all and its chunks
+     * are the cold run's. */
+    {
+        const auto with = shape(20000, &r);
+        const std::vector<int64_t> ends = { 8192, 16384, 20000 };
+        CHECK(with.first == ends);
+        CHECK(with.second.empty());
+    }
+
+    /* Never past the history's end: a history ending exactly on the last chunk's end (12928) marks
+     * it, as an ordinary chunk-end snapshot, and needs no cut for it -- with or without in-step
+     * support. */
+    r.history_end = 12928;
+    CHECK_EQ(f.sch.plan_chunk(8192, 12928, 8192, &ck, 0, &r), 4736);
+    CHECK_EQ(ck, 12928);
+    f.sch.set_ckpt_inside(false);
+    CHECK_EQ(f.sch.plan_chunk(8192, 12928, 8192, &ck, 0, &r), 4736);
+    CHECK_EQ(ck, 12928);
+
+    /* Without in-step support the position inside the chunk marks nothing, and nothing is cut to
+     * reach it. */
+    r.history_end = 12960;
+    CHECK_EQ(f.sch.plan_chunk(0, 12975, 8192, &ck, 0, &r), 8192);
+    CHECK_EQ(ck, -1);
+    CHECK_EQ(f.sch.plan_chunk(8192, 12975, 8192, &ck, 0, &r), 4783);
+    CHECK_EQ(ck, -1);
+
+    /* The turn after p32k resumes at 25856 and re-prefills [25856, 25916) as one 60-token chunk,
+     * which marks nothing: the snapshot it resumed from is behind it. */
+    f.sch.set_ckpt_inside(true);
+    CHECK_EQ(f.sch.plan_chunk(25856, 25916, 8192, &ck, 0, &r), 60);
+    CHECK_EQ(ck, -1);
+
+    /* The whole loop: one snapshot, inside the last chunk, on the position the next turn resumes
+     * from. */
+    Fixture g(/*blocks=*/4096, /*states=*/64, /*max_tok=*/8192, /*max_ctx=*/65536);
+    g.cfg.checkpoint_interval = 65536;
+    CHECK_OK(g.start());
+    g.sch.set_ckpt_inside(true);
+    auto first = g.request(9000, 1);
+    first->history_end = 8900;           /* the quantum below it is 8896 */
+    REQUIRE(g.add(std::move(first)) != 0);
+    for (int i = 0; i < 8 && g.sch.step(); ++i) g.commit_plain();
+    const std::vector<int64_t> want = { 8896 };
+    CHECK(g.pc.committed == want);
+}
+
+/* The history rule's gates under the first interval: a history ending under the floor
+ * (kWindowSnapshotMin + the quantum), no prefix cache to resume from it, --prefill-tail-snapshot
+ * off and --prefix-resume exact each leave the prompt with no snapshot, and a window snapshot
+ * keeps tail_checkpoint's own rule. None of them changes a chunk: the mark is all the history's
+ * end adds. */
+TEST(a_history_end_under_the_first_interval_keeps_its_gates) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512);
+    f.cfg.checkpoint_interval = 1024;    /* quantum 64, so the floor is 512 + 64 */
+    CHECK_OK(f.start());
+    f.sch.set_ckpt_inside(true);
+    Request r;
+    int64_t ck = -1;
+
+    /* A history of 550 rounds to 512, under the 576 the floor asks for: the prompt runs as one
+     * chunk with a 38-token tail and marks nothing. */
+    r.history_end = 550;
+    CHECK_EQ(f.sch.plan_chunk(0, 600, 512, &ck, 0, &r), 512);
+    CHECK_EQ(ck, -1);
+    CHECK_EQ(f.sch.plan_chunk(512, 600, 512, &ck, 0, &r), 88);
+    CHECK_EQ(ck, -1);
+
+    /* 640 rounds to 640, past the floor and inside [512, 700): marked there. */
+    r.history_end = 640;
+    CHECK_EQ(f.sch.plan_chunk(512, 700, 512, &ck, 0, &r), 188);
+    CHECK_EQ(ck, 640);
+
+    /* No prefix cache, --prefill-tail-snapshot off, or --prefix-resume exact: the same chunks, no
+     * mark. */
+    for (int which = 0; which < 3; ++which) {
+        Fixture n(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512);
+        n.cfg.checkpoint_interval = 1024;
+        if (which == 0) n.cfg.prefix_cache = false;
+        if (which == 1) n.cfg.prefill_tail_snapshot = false;
+        if (which == 2) n.cfg.prefix_exact = true;
+        CHECK_OK(n.start());
+        n.sch.set_ckpt_inside(true);
+        CHECK_EQ(n.sch.plan_chunk(512, 700, 512, &ck, 0, &r), 188);
+        CHECK_EQ(ck, -1);
+    }
+
+    /* A window snapshot (geometry.window_ckpt: a sliding window with no linear state) leaves the
+     * slot to tail_checkpoint's window rule: the history's end changes nothing in the plan, whichever
+     * way that rule goes. */
+    Fixture w(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/4096,
+              /*windowed=*/true);
+    w.prog.kv_groups.erase(w.prog.kv_groups.begin() + 1, w.prog.kv_groups.begin() + 3);
+    w.prog.ops.resize(1);
+    w.prog.buffers.resize(1);
+    w.kv.setup(w.prog.kv_groups, w.cfg.max_ctx, 4096, 64);
+    w.pc.groups = { 0 };
+    w.cfg.checkpoint_interval = 1024;
+    CHECK_OK(w.start());
+    CHECK(w.sch.geometry().window_ckpt);
+    w.sch.set_ckpt_inside(true);
+    r.history_end = 640;
+    int64_t with_ck = -1, without_ck = -1;
+    CHECK_EQ(w.sch.plan_chunk(0, 700, 512, &with_ck, 0, &r),
+             w.sch.plan_chunk(0, 700, 512, &without_ck, 0, nullptr));
+    CHECK_EQ(with_ck, without_ck);
+    r.history_end = 550;                  /* under the floor, still nothing extra */
+    CHECK_EQ(w.sch.plan_chunk(0, 700, 512, &with_ck, 0, &r),
+             w.sch.plan_chunk(0, 700, 512, &without_ck, 0, nullptr));
+    CHECK_EQ(with_ck, without_ck);
+
+    /* A request's own checkpoint (Request::checkpoint_at) still cuts where it asks, on the quantum
+     * below its position, and the history's mark is taken in the chunk after that cut. */
+    r.history_end = 800;                 /* the quantum below it is 768 */
+    CHECK_EQ(f.sch.plan_chunk(512, 900, 512, &ck, 700, &r), 128);
+    CHECK_EQ(ck, 640);
+    CHECK_EQ(f.sch.plan_chunk(640, 900, 512, &ck, 700, &r), 260);
+    CHECK_EQ(ck, 768);
 }
 
 /* The tokens after a cut at the history's end are a last chunk in all but name: --prefill-interleave
@@ -935,7 +1138,8 @@ TEST(generation_prompt_straddling_interval_does_not_snapshot_past_history_end) {
         CHECK(il.pc.committed == want);
     }
 
-    /* Short prompt straddling the first interval runs in one chunk with no snapshot. */
+    /* Short prompt straddling the first interval runs in one chunk with no snapshot: its
+     * history's end (192) is under the floor history_checkpoint needs. */
     r.history_end = 250;
     CHECK_EQ(f.sch.plan_chunk(0, 270, 512, &ck, 0, &r), 270);
     CHECK_EQ(ck, -1);
@@ -943,9 +1147,15 @@ TEST(generation_prompt_straddling_interval_does_not_snapshot_past_history_end) {
     Fixture g(/*blocks=*/4096, /*states=*/64, /*max_tok=*/2048);
     g.cfg.checkpoint_interval = 1024;
     CHECK_OK(g.start());
+    /* A history ending under the interval marks the quantum below it, but only where the plugin
+     * can snapshot inside the chunk: 1020 rounds to 960, inside the one chunk [0, 1030), and this
+     * engine has no such support, so the prompt runs as it does without a history's end. */
     r.history_end = 1020;
     CHECK_EQ(g.sch.plan_chunk(0, 1030, 2048, &ck, 0, &r), 1030);
     CHECK_EQ(ck, -1);
+    g.sch.set_ckpt_inside(true);
+    CHECK_EQ(g.sch.plan_chunk(0, 1030, 2048, &ck, 0, &r), 1030);
+    CHECK_EQ(ck, 960);
 }
 
 /* A preempted chat request re-prefilling prompt ++ output has non-empty output: plan_chunk must
@@ -3527,7 +3737,10 @@ TEST(draft_max_lanes_gates_the_block_drafter_above_k_and_resumes_below) {
     CHECK_EQ(f.sch.metrics().running, 3);
 
     /* Three running, K = 2: no row drafts, the step is counted, but every sequence still gets its
-     * context row (the drafter's KV keeps growing) and nothing is left half-staged. */
+     * context row (the drafter's KV keeps growing) and nothing is left half-staged. This fixture's
+     * drafter has no window, the one shape that cannot skip the pass and let a window slide past the
+     * hole (a windowed drafter does skip it: draft_max_lanes_skips_the_context_pass_and_waits_for_
+     * the_window). */
     Scheduler::BlockRow rows[4];
     CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
     CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
@@ -4003,11 +4216,231 @@ TEST(a_split_drafter_refill_and_the_lane_gate_together) {
     }
     CHECK_EQ(n, 0);                                         /* two decoding > K = 1: gated */
     CHECK(f.sch.metrics().draft_gated_steps > 0);
+    /* Both decode now, so the step is all decode rows: a gated one runs no context pass, and each
+     * sequence's range is invalidated at the committed end rather than stretched over the positions
+     * nothing wrote. */
+    REQUIRE(f.sch.step() != nullptr);
+    {
+        int prefill = 0;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (e.is_prefill) ++prefill;
+        REQUIRE(prefill == 0);
+    }
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    f.commit_plain(12);
+    f.sch.block_end();
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    const int64_t at = f.sch.find(a)->n_computed;
+    CHECK_EQ(lo, at);
+    CHECK_EQ(hi, at);
+    REQUIRE(f.sch.draft_range(b, &lo, &hi));
+    CHECK_EQ(lo, f.sch.find(b)->n_computed);
     CHECK_OK(f.sch.cancel(b));
     CHECK_OK(f.sch.reap(b));
-    f.step_commit(12);
-    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 1);   /* one left: drafts, hole already refilled */
+    f.step_commit(13);
+    /* One left, at K: the gate is off, but the drafter's window has not slid past the invalidated
+     * point (that takes 511 tokens of decode), so no row is offered and nothing drafts. Refilling
+     * the window takes the ungated steps that follow, not a pass this step skipped. This prompt's
+     * 64-token budget ends long first, so proposals never come back here. */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4), 0);
+    CHECK(!f.sch.block_context_skipped());
+    /* The ungated pass runs again (a row is a row whether or not it may draft) and fills forward
+     * from the committed end; only the proposal is held back. */
+    CHECK(f.sch.block_context(1) != nullptr);
     f.sch.block_end();
+    REQUIRE(f.sch.draft_range(a, &lo, &hi));
+    CHECK_EQ(lo, at);                              /* the floor the gated step left, unmoved */
+    CHECK(hi > lo);                                /* and the skipped positions filled forward */
+}
+
+namespace {
+/* `n` requests of a 16-token prompt with room to decode far past a drafter window, stepped until
+ * each has produced a token, so every one of them decodes from here. */
+void decode_with_room(Fixture& f, uint64_t* ids, int n) {
+    for (int i = 0; i < n; ++i) ids[i] = f.submit(16, 4000);
+    for (int k = 0; k < 8; ++k) {
+        f.step_commit();
+        bool all = true;
+        for (int i = 0; i < n; ++i)
+            if (f.sch.find(ids[i])->output.empty()) all = false;
+        if (all) break;
+    }
+}
+}  /* namespace */
+
+/* --draft-max-lanes, the true zero-draft step: with a windowed drafter and a step of decode rows
+ * only, a gated step runs no pass of the drafter's at all. Its range is invalidated at the
+ * committed end, and proposals stay away until the window has slid a whole window past it. */
+TEST(draft_max_lanes_skips_the_context_pass_and_waits_for_the_window) {
+    const int32_t win = 64;
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 1;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;              /* the window lives in the drafter's own group */
+    f.add_draft_window("draft.kv_draft_local", win, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    decode_with_room(f, ids, 3);
+    for (int i = 0; i < 3; ++i) REQUIRE(!f.sch.find(ids[i])->output.empty());
+
+    /* On the card, as the engine stages it: block_begin before the commit, block_end after. Three
+     * decoding over K = 1, every entry a decode row: no row, no context batch, no hidden states
+     * staged. */
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, /*on_card=*/true), 0);
+    CHECK_EQ(f.sch.metrics().draft_gated_steps, (int64_t)1);
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+    CHECK(!f.sch.block_context_skipped());         /* cleared: the next step decides again */
+
+    /* The committed end, and the range emptied there rather than stretched across the skipped
+     * positions. */
+    const int64_t at = f.sch.find(ids[0])->n_computed;
+    int64_t lo = -1, hi = -1;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t n = f.sch.find(ids[i])->n_computed;
+        REQUIRE(f.sch.draft_range(ids[i], &lo, &hi));
+        CHECK_EQ(n, at);
+        CHECK_EQ(lo, n);
+        CHECK_EQ(hi, n);
+    }
+
+    /* The gate drops (one sequence left, at K). No row is offered while the step's reads still
+     * reach the invalidated point, so nothing drafts; the pass itself runs again and fills from
+     * the committed end. The first proposal comes back exactly when the window has slid past the
+     * point: the on-card anchor is next_lo = pre + 1 for a decode row (pre, the committed end
+     * before the step, plus the one token the step computes), and the guard admits it at
+     * next_lo - win + 1 >= at, i.e. next_lo = at + win - 1. */
+    CHECK_OK(f.sch.cancel(ids[1]));
+    CHECK_OK(f.sch.cancel(ids[2]));
+    f.step_commit();
+    CHECK_OK(f.sch.reap(ids[1]));
+    CHECK_OK(f.sch.reap(ids[2]));
+    int64_t resumed = -1, prev_anchor = -1;
+    for (int k = 0; k < 4 * win; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        const int64_t pre = f.sch.find(ids[0])->n_computed;
+        const int64_t next_lo = pre + 1;                      /* block_begin(on_card) anchor */
+        const int n = f.sch.block_begin(8, 7, 0, 99, rows, 4, true);
+        CHECK(!f.sch.block_context_skipped());                /* gate off: never a skip now */
+        CHECK(f.sch.block_context(1) != nullptr);             /* the pass refills behind the wait */
+        f.commit_plain();
+        f.sch.block_end();
+        if (k == 0) {
+            CHECK_EQ(n, 0);
+            REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+            CHECK_EQ(lo, at);                                 /* the invalidated floor */
+        }
+        if (n > 0) { resumed = next_lo; break; }
+        prev_anchor = next_lo;
+    }
+    CHECK_EQ(resumed, at + (int64_t)win - 1);
+    CHECK_EQ(prev_anchor + 1, resumed);   /* not a token earlier: one short of the guard's edge */
+}
+
+/* A step that keeps a prefill row keeps the context pass, and so keeps draft_hi moving: its hidden
+ * states are the drafter's to read and no later pass can rebuild them. Also the step after a skip
+ * decides anew, so the marker never leaks into a pass. */
+TEST(draft_max_lanes_keeps_the_context_pass_when_the_step_has_a_prefill_row) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/512, /*max_ctx=*/8192);
+    f.cfg.n_spec = 7;
+    f.cfg.draft_max_lanes = 2;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 0;
+    f.add_draft_window("draft.kv_draft_local", 64, /*drafter_flag=*/true);
+    CHECK_OK(f.start());
+    uint64_t ids[3];
+    decode_with_room(f, ids, 3);
+
+    /* A gated all-decode step first: that one skips the pass. */
+    REQUIRE(f.sch.step() != nullptr);
+    Scheduler::BlockRow rows[4];
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* 3 decoding > K = 2 */
+    CHECK(f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+
+    /* A long prompt beside the three: the plan holds one prefill chunk and still loads the gate
+     * past K, so the context pass runs as before and draft_hi moves over the rows. */
+    const uint64_t slow = f.submit(1500, 64);
+    bool mixed = false;
+    for (int k = 0; k < 8 && !mixed; ++k) {
+        REQUIRE(f.sch.step() != nullptr);
+        int decode = 0, prefill = 0;
+        for (const StepEntry& e : f.sch.plan().e) {
+            if (e.is_prefill) ++prefill;
+            else ++decode;
+        }
+        mixed = prefill > 0 && decode >= 3;
+        if (mixed) break;
+        f.commit_plain();
+    }
+    REQUIRE(mixed);
+    CHECK(f.sch.find(slow)->output.empty());                     /* still mid-prompt */
+    CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* gated, but a prefill row is in it */
+    CHECK(!f.sch.block_context_skipped());
+    CHECK(f.sch.block_context(1) != nullptr);
+    CHECK(f.sch.block_query(1) == nullptr);
+    f.commit_plain();
+    f.sch.block_end();
+    int64_t lo = -1, hi = -1;
+    REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+    CHECK(hi > lo);                          /* old behaviour: the range keeps growing */
+}
+
+/* Neither a drafter with no window nor a tree can take the zero-draft step: the one would have no
+ * window to slide past the skipped positions (its floor would stop it for good), the other restages
+ * its accepted path from the card. Both keep the context pass when gated. */
+TEST(draft_max_lanes_still_runs_the_context_pass_without_a_window_and_for_a_tree) {
+    {
+        Fixture f;                                              /* no windowed group anywhere */
+        f.start_block_drafter(7, /*max_lanes=*/2);
+        uint64_t ids[3];
+        gate_decode_three(f, ids);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 0, 99, rows, 4, true), 0);   /* 3 decoding > K = 2 */
+        CHECK(!f.sch.block_context_skipped());
+        CHECK(f.sch.block_context(1) != nullptr);
+        f.commit_plain();
+        f.sch.block_end();
+        int64_t lo = -1, hi = -1;
+        REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+        CHECK(hi > lo);
+    }
+    {
+        Fixture f;
+        f.cfg.n_spec = 7;
+        f.cfg.draft_max_lanes = 2;
+        f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+        f.prog.drafter.depth = 7;
+        f.prog.drafter.window = 512;                            /* a window, and still a tree */
+        f.prog.drafter_tree = true;
+        CHECK_OK(f.start());
+        uint64_t ids[3];
+        gate_decode_three(f, ids);
+        REQUIRE(f.sch.step() != nullptr);
+        Scheduler::BlockRow rows[4];
+        CHECK_EQ(f.sch.block_begin(8, 7, 512, 99, rows, 4, true), 0);
+        CHECK(!f.sch.block_context_skipped());
+        CHECK(f.sch.block_context(1) != nullptr);
+        f.commit_plain();
+        f.sch.block_end();
+        int64_t lo = -1, hi = -1;
+        REQUIRE(f.sch.draft_range(ids[0], &lo, &hi));
+        CHECK(hi > lo);
+    }
 }
 
 TEST(a_prefix_hit_with_no_checkpoint_near_the_cap_is_kept_whole) {
@@ -12062,4 +12495,99 @@ TEST(the_batch_reports_the_distance_to_the_next_checkpoint) {
         REQUIRE(b != nullptr);
         CHECK_EQ(b->ckpt_next, (int64_t)256);
     }
+}
+
+/* The prefill skip's distance guard and the history rule must name the same position. A chunk that
+ * skipped prompt layers up to a point past the history's end would leave the window chain of the
+ * snapshot written there unwritten (arch/deepseek41/deepseek41.cpp, ced_skip_after_layer), so the
+ * guard's position has to be the rule's, never a later one. Both sides are pinned here: a history
+ * below the first interval (the case the rule exists for) with its end on the quantum, off it, and
+ * between intervals, plus the two directions that are allowed to differ and only in the safe way. */
+TEST(the_next_checkpoint_distance_names_the_history_snapshot_exactly) {
+    Fixture f;                                       /* interval 256, quantum 64, budget 512 */
+    f.cfg.checkpoint_interval = 1024;                /* the history rule writes under it; floor 576 */
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().checkpoint_interval, (int64_t)1024);
+    CHECK_EQ(f.sch.geometry().quantum, (int64_t)64);
+    alignas(16) char pool[0x400];
+    BatchBuilder bb;
+    std::vector<BatchBuilder::RankIO> rio;
+    rio.push_back({ 0, nullptr, &f.prog, pool });
+    f.init_batch_builder(bb, rio);
+
+    Request r;
+    r.prompt.resize(4096);
+    CHECK_OK(f.kv.add_sequence(7));
+    CHECK_OK(f.kv.ensure(7, 4096));
+
+    auto at = [&](int64_t ctx, int32_t n_tok) {
+        StepPlan p;
+        p.reset();
+        StepEntry e;
+        e.req = &r;
+        e.seq = 7;
+        e.card = 0;
+        e.ctx_len = (int32_t)ctx;
+        e.n_tokens = n_tok;
+        e.is_prefill = true;
+        p.e.push_back(e);
+        p.n_tok = n_tok;
+        const RadBatch* b = bb.build(p, f.kv, 0);
+        return b ? b->ckpt_next : INT64_MIN;   /* a failed build fails the CHECK below */
+    };
+
+    /* A chunk ending at 800 with the history ending at 950: the rule writes 896, and the guard names
+     * the same 96 rows, so this is exactly the chunk whose skip must stop at the snapshot. */
+    r.history_end = 950;
+    CHECK_EQ(f.sch.history_checkpoint(r.history_end), (int64_t)896);
+    CHECK_EQ(at(736, 64), (int64_t)96);
+    CHECK_EQ(800 + at(736, 64), f.sch.history_checkpoint(r.history_end));
+    /* Off the grid: an end at 890 writes 832, and the guard names 832, not the 896 a rounded-up
+     * position would give. */
+    r.history_end = 890;
+    CHECK_EQ(f.sch.history_checkpoint(r.history_end), (int64_t)832);
+    CHECK_EQ(at(736, 64), (int64_t)32);
+    CHECK_EQ(800 + at(736, 64), f.sch.history_checkpoint(r.history_end));
+    /* On the quantum: an end at 896 writes at 896, and a chunk that ends 64 rows before it is told
+     * so. */
+    r.history_end = 896;
+    CHECK_EQ(f.sch.history_checkpoint(r.history_end), (int64_t)896);
+    CHECK_EQ(at(736, 96), (int64_t)64);
+    /* A chunk that ends on the snapshot itself is not asked to protect it: take() drops a position
+     * at or before the chunk's own end, and the plugin's own refusal (a chunk that writes a
+     * checkpoint) covers that chunk. The guard then names the next one, the interval's 1024. */
+    CHECK_EQ(at(832, 64), (int64_t)128);
+    /* A history just under one interval is still the rule's: an end at 1000 writes 960, which comes
+     * before the interval's 1024, so the guard names 960. */
+    r.history_end = 1000;
+    CHECK_EQ(f.sch.history_checkpoint(r.history_end), (int64_t)960);
+    CHECK_EQ(at(736, 64), (int64_t)160);
+    CHECK_EQ(800 + at(736, 64), f.sch.history_checkpoint(r.history_end));
+    /* At the interval the rule stands aside and the interval is what the guard names. */
+    r.history_end = 1024;
+    CHECK_EQ(f.sch.history_checkpoint(r.history_end), (int64_t)-1);
+    CHECK_EQ(at(736, 64), (int64_t)224);
+    CHECK_EQ(800 + at(736, 64), (int64_t)1024);
+    /* Under the floor (a 550-token history rounds to 512) the rule writes nothing at all, and the
+     * guard falls back to the interval's 1024: there is no snapshot to protect, so nothing is
+     * claimed and nothing is missed. */
+    r.history_end = 550;
+    CHECK_EQ(f.sch.history_checkpoint(r.history_end), (int64_t)-1);
+    CHECK_EQ(at(736, 64), (int64_t)224);
+
+    /* With no prefix cache to resume from, the rule writes nothing where the guard still names 896:
+     * the guard reads the request, not the configuration, so it skips more than it needs to. That is
+     * the safe direction and the only one allowed to differ. */
+    Fixture n;
+    n.cfg.checkpoint_interval = 1024;
+    n.cfg.prefix_cache = false;
+    CHECK_OK(n.start());
+    Request rc;
+    rc.prompt.resize(4096);
+    rc.history_end = 950;
+    CHECK_EQ(n.sch.history_checkpoint(rc.history_end), (int64_t)896);   /* the rule itself is geometric */
+    int64_t ck = -1;
+    n.sch.set_ckpt_inside(true);
+    CHECK_EQ(n.sch.plan_chunk(736, 1000, 512, &ck, 0, &rc), 264);
+    CHECK_EQ(ck, -1);                                                    /* and this deployment takes none */
 }

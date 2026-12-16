@@ -176,6 +176,97 @@ def _parse_asm_per_kernel_stats(asm_path: Path) -> Dict[str, Dict[str, Any]]:
     return stats
 
 
+# Integer kernel fields the gate reads. A null or absent radisa value falls back to the number the
+# compiler wrote into the `.s` metadata; if neither has one the gate fails naming the field. A missing
+# count must never read as 0, since 0 is exactly what the spill gate looks for.
+_META_INT_FIELDS = (
+    ".vgpr_count",
+    ".sgpr_count",
+    ".group_segment_fixed_size",
+    ".private_segment_fixed_size",
+    ".vgpr_spill_count",
+    ".sgpr_spill_count",
+    ".max_flat_workgroup_size",
+)
+_RADISA_SNIPPET = "<snippet>"  # the pseudo-kernel radisa reports for input with no kernel symbol
+
+
+def _parse_asm_kernel_metadata(asm_text: str) -> Optional[Dict[str, Dict[str, int]]]:
+    """Read `amdhsa.kernels` from the `.amdgpu_metadata` block of a gfx1201 `.s`.
+
+    Returns {kernel name: {field: int}} for the fields in `_META_INT_FIELDS` that hold a number,
+    `{}` for an explicit `amdhsa.kernels: []`, or None when the block or the list cannot be read.
+    """
+    m = re.search(r"^[ \t]*\.amdgpu_metadata[ \t]*$(.*?)^[ \t]*\.end_amdgpu_metadata", asm_text, re.M | re.S)
+    if not m:
+        return None
+    entries: List[Dict[str, str]] = []
+    in_list = False
+    for line in m.group(1).splitlines():
+        if not in_list:
+            km = re.fullmatch(r"amdhsa\.kernels:\s*(\[\])?\s*", line)
+            if km:
+                if km.group(1):
+                    return {}
+                in_list = True
+            continue
+        if line and not line[0].isspace():
+            break  # the next top-level key ends the kernel list
+        em = re.fullmatch(r"  (- |  )(\.[\w.]+):\s*(.*?)\s*", line)
+        if not em:
+            continue  # deeper lines (.args entries) and blank lines
+        if em.group(1) == "- ":
+            entries.append({})
+        if not entries:
+            return None
+        entries[-1][em.group(2)] = em.group(3).strip("'\"")
+    if not in_list or not entries:
+        return None  # no list, or a bare `amdhsa.kernels:` (null, not an explicit [])
+    kernels: Dict[str, Dict[str, int]] = {}
+    for e in entries:
+        name = e.get(".name")
+        if not name:
+            return None
+        kernels[name] = {f: int(e[f]) for f in _META_INT_FIELDS if re.fullmatch(r"\d+", e.get(f, ""))}
+    return kernels
+
+
+def _asm_has_kernel_symbol(asm_text: str) -> bool:
+    return bool(re.search(r"^[ \t]*(\.amdhsa_kernel\s|\.type\s+[^,\n]+,\s*@function)", asm_text, re.M))
+
+
+def _is_host_only_unit(asm_text: str, asm_meta: Optional[Dict[str, Dict[str, int]]], rep: Dict[str, Any]) -> bool:
+    """True only for a unit that compiled to no device code: the `.s` lists `amdhsa.kernels: []`, has no
+    `.amdhsa_kernel` directive or `@function` symbol, and radisa returned exactly one `<snippet>` with
+    0 instructions. Anything else (instructions in the snippet, a second entry) is audited normally.
+    """
+    ks = rep.get("kernels") or []
+    if asm_meta != {} or _asm_has_kernel_symbol(asm_text) or len(ks) != 1:
+        return False
+    k = ks[0]
+    n = k.get("instructions")
+    return k.get("name") == _RADISA_SNIPPET and type(n) is int and n == 0
+
+
+def _resolve_meta_ints(
+    radisa_meta: Dict[str, Any], asm_meta: Optional[Dict[str, int]]
+) -> Tuple[Dict[str, int], Dict[str, str], List[str]]:
+    """Return (values, fields taken from the `.s` metadata, fields missing from both sources)."""
+    values: Dict[str, int] = {}
+    from_asm: Dict[str, str] = {}
+    missing: List[str] = []
+    for f in _META_INT_FIELDS:
+        v = radisa_meta.get(f)
+        if type(v) is int or (isinstance(v, str) and re.fullmatch(r"\d+", v)):
+            values[f] = int(v)
+        elif asm_meta is not None and f in asm_meta:
+            values[f] = asm_meta[f]
+            from_asm[f] = "asm-metadata"
+        else:
+            missing.append(f)
+    return values, from_asm, missing
+
+
 def _compile_hip_to_gfx1201_asm(
     hip_path: Path,
     out_asm: Path,
@@ -367,6 +458,9 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
 
             rep = res["radisa_rep"]
             asm_stats = res["asm_stats"]
+            asm_text = res["asm_path"].read_text(encoding="utf-8", errors="replace")
+            asm_meta = _parse_asm_kernel_metadata(asm_text)
+            host_only = _is_host_only_unit(asm_text, asm_meta, rep)
 
             for gf in rep.get("findings", []):
                 if gf.get("severity") in ("error", "incomplete"):
@@ -376,18 +470,76 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                         "msg": f"{unit}: radisa {gf.get('severity')} [{gf.get('rule')}]: {gf.get('message')}",
                     })
 
+            if asm_meta is None:
+                failures.append({
+                    "key": (unit, "", "asm-metadata"),
+                    "unit": unit,
+                    "msg": f"{unit}: cannot read the amdhsa.kernels list in {res['asm_path'].name}",
+                })
+            else:
+                returned = {str(k.get("name", "")) for k in rep.get("kernels", []) or []}
+                for missed in sorted(set(asm_meta) - returned):
+                    failures.append({
+                        "key": (unit, missed, "not-audited"),
+                        "unit": unit,
+                        "msg": f"{unit}::{_shorten_kernel_name(missed)}: kernel is in the .s metadata but radisa did not report it",
+                    })
+
+            if asm_meta == {} and not host_only:
+                n_rep = len(rep.get("kernels") or [])
+                failures.append({
+                    "key": (unit, "", "no-kernels"),
+                    "unit": unit,
+                    "msg": (
+                        f"{unit}: the .s lists no kernels, but it is not a host-only unit "
+                        f"(radisa returned {n_rep} entries; host-only needs one 0-instruction {_RADISA_SNIPPET} "
+                        f"and no kernel symbol in the .s)"
+                    ),
+                })
+
+            if host_only:
+                # No device code: radisa's lone 0-instruction <snippet> carries an `incomplete`
+                # BYTE_COVERAGE finding by construction. Only that finding is set aside.
+                print(f"[radisa-gate] {unit}: 0 kernels (host-only)", file=sys.stderr, flush=True)
+                for f in rep["kernels"][0].get("findings", []) or []:
+                    if f.get("severity") in ("error", "incomplete") and not (
+                        f.get("rule") == "BYTE_COVERAGE" and f.get("severity") == "incomplete"
+                    ):
+                        failures.append({
+                            "key": (unit, _RADISA_SNIPPET, f"hazard:{f.get('rule')}"),
+                            "unit": unit,
+                            "msg": f"{unit}::{_RADISA_SNIPPET}: radisa {f.get('severity')} [{f.get('rule')}]: {f.get('message')}",
+                        })
+                rows.append({"unit": unit, "kernel_full": "", "kernel_short": "0 kernels (host-only)", "host_only": True})
+                continue
+
             for k in rep.get("kernels", []):
                 kname = str(k.get("name", ""))
+                kshort = _shorten_kernel_name(kname)
+                print(f"[radisa-gate] {unit}::{kshort}", file=sys.stderr, flush=True)
                 meta = k.get("metadata", {}) or {}
-                vgprs = int(meta.get(".vgpr_count", 0))
-                sgprs = int(meta.get(".sgpr_count", 0))
-                lds_b = int(meta.get(".group_segment_fixed_size", 0))
-                priv_b = int(meta.get(".private_segment_fixed_size", 0))
-                v_spills = int(meta.get(".vgpr_spill_count", 0))
-                s_spills = int(meta.get(".sgpr_spill_count", 0))
-                wg_thr = int(meta.get(".max_flat_workgroup_size", 256) or 256)
+                if asm_meta is not None and kname not in asm_meta:
+                    failures.append({
+                        "key": (unit, kname, "not-in-asm"),
+                        "unit": unit,
+                        "msg": f"{unit}::{kshort}: radisa reported a kernel the .s metadata does not list",
+                    })
+                vals, from_asm, missing = _resolve_meta_ints(meta, (asm_meta or {}).get(kname))
+                for f in missing:
+                    failures.append({
+                        "key": (unit, kname, f"meta:{f}"),
+                        "unit": unit,
+                        "msg": f"{unit}::{kshort}: {f} is missing in radisa's report and in the .s metadata",
+                    })
+                vgprs, sgprs = vals.get(".vgpr_count"), vals.get(".sgpr_count")
+                lds_b, priv_b = vals.get(".group_segment_fixed_size"), vals.get(".private_segment_fixed_size")
+                v_spills, s_spills = vals.get(".vgpr_spill_count"), vals.get(".sgpr_spill_count")
+                wg_thr = vals.get(".max_flat_workgroup_size")
 
-                waves_simd, wgs_cu = _compute_wgs_per_cu(vgprs, lds_b, wg_thr)
+                if vgprs is not None and lds_b is not None and wg_thr is not None:
+                    waves_simd, wgs_cu = _compute_wgs_per_cu(vgprs, lds_b, wg_thr)
+                else:
+                    waves_simd = wgs_cu = None
 
                 st = asm_stats.get(kname, {})
                 total_inst = max(1, int(k.get("instructions", st.get("total_inst", 1)) or 1))
@@ -411,8 +563,14 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                         "msg": f"{unit}::{_shorten_kernel_name(kname)}: ISA hazard(s): {er}",
                     })
 
+                if missing:
+                    err_rules.append("META_MISSING")  # failure already recorded per field above
+
                 spill_findings = [f for f in k_findings if f.get("rule") == "REGISTER_SPILL"]
-                if v_spills == 0:
+                if v_spills is None:
+                    # No count in either source: already a named gate failure above, not a pass.
+                    has_spill = False
+                elif v_spills == 0:
                     # Pure SGPR-to-VGPR lane spills and local-array-only frames have 0 VGPR spills.
                     has_spill = False
                 elif spill_findings and any("spill_analysis" in f for f in spill_findings):
@@ -451,6 +609,7 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                     "wmma_count": wmma_cnt,
                     "err_rules": err_rules,
                     "warn_rules": warn_rules,
+                    "meta_from_asm": sorted(from_asm),
                 })
         return rows, failures, cc_entries, u_results
 
@@ -515,12 +674,16 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
         cc_path.parent.mkdir(parents=True, exist_ok=True)
         cc_path.write_text(json.dumps(compile_commands_entries, indent=2) + "\n", encoding="utf-8")
 
+    kernel_rows = [r for r in all_rows if not r.get("host_only")]
+    host_only_units = [r["unit"] for r in all_rows if r.get("host_only")]
+
     # Write JSON report
     report_json = {
         "schema": "radisa-pr-gate/2",
         "status": "FAIL" if gate_failures else "PASS",
         "units_checked": len(hip_files),
-        "kernels_checked": len(all_rows),
+        "kernels_checked": len(kernel_rows),
+        "host_only_units": host_only_units,
         "failures": gate_failures,
         "pre_existing_failures": pre_existing_failures,
         "kernels": all_rows,
@@ -532,14 +695,21 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
         "### GFX1201 (`radisa`) Static ISA Gate",
         "",
         f"- **Units compiled on CPU (`--offload-arch=gfx1201`):** {len(hip_files)}",
-        f"- **Kernels audited:** {len(all_rows)}",
+        f"- **Kernels audited:** {len(kernel_rows)}",
+        f"- **Host-only units (0 kernels):** {len(host_only_units)}",
         f"- **Gate Verdict:** **{'FAIL' if gate_failures else 'PASS'}** ({len(gate_failures)} failure(s))",
         "",
         "| Unit | Kernel | VGPR | SGPR | LDS (B) | Waves/SIMD | WGs/CU | Spills (B/V/S) | VOPD (`v_dual_*`) | WMMA | `radisa` Hazards |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
+    def _n(v: Any) -> str:
+        return "missing" if v is None else str(v)
+
     for r in all_rows:
-        spills_str = f"{r['private_bytes']}B / {r['vgpr_spills']} / {r['sgpr_spills']}"
+        if r.get("host_only"):
+            md_lines.append(f"| `{r['unit']}` | 0 kernels (host-only) | - | - | - | - | - | - | - | - | - |")
+            continue
+        spills_str = f"{_n(r['private_bytes'])}B / {_n(r['vgpr_spills'])} / {_n(r['sgpr_spills'])}"
         vopd_str = f"{r['vopd_count']} ({r['vopd_pct']}%)"
         if r["err_rules"]:
             haz_str = "FAIL: " + ", ".join(r["err_rules"])
@@ -548,8 +718,8 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
         else:
             haz_str = "PASS (0)"
         md_lines.append(
-            f"| `{r['unit']}` | `{r['kernel_short']}` | {r['vgprs']} | {r['sgprs']} | {r['lds_bytes']} | "
-            f"{r['waves_per_simd']} | {r['wgs_per_cu']} | {spills_str} | {vopd_str} | {r['wmma_count']} | {haz_str} |"
+            f"| `{r['unit']}` | `{r['kernel_short']}` | {_n(r['vgprs'])} | {_n(r['sgprs'])} | {_n(r['lds_bytes'])} | "
+            f"{_n(r['waves_per_simd'])} | {_n(r['wgs_per_cu'])} | {spills_str} | {vopd_str} | {r['wmma_count']} | {haz_str} |"
         )
     md_lines.append("")
     if pre_existing_failures:

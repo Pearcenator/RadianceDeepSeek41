@@ -7,16 +7,37 @@ The presets target 32 GiB Radeon AI PRO R9700 cards (`gfx1201`). Tensor parallel
 | GPUs | Installed host RAM | Starting context | Preset |
 |---|---:|---:|---|
 | 4 | 256 GiB | 400,000 | [TP4 / 256](configs/ds41-tp4-256gib.yaml) |
-| 4 | 128 GiB | 65,536 | [TP4 / 128](configs/ds41-tp4-128gib.yaml) |
+| 4 | 192 GiB | 131,072 | [TP4 / 192](configs/ds41-tp4-192gib.yaml) |
+| 4 | 128 GiB | 131,072 | [TP4 / 128](configs/ds41-tp4-128gib.yaml) |
 | 4 | 96 GiB | 32,768 | [TP4 / 96](configs/ds41-tp4-96gib.yaml) |
-| 2 | 192 GiB | 65,536 | [TP2 / 192](configs/ds41-tp2-192gib.yaml) |
-| 2 | 128 GiB | 32,768 | [TP2 / 128](configs/ds41-tp2-128gib.yaml) |
+| 2 | 256 GiB | 131,072 | [TP2 / 256](configs/ds41-tp2-256gib.yaml) |
+| 2 | 192 GiB | 131,072 | [TP2 / 192](configs/ds41-tp2-192gib.yaml) |
+| 2 | 128 GiB | 65,536 | [TP2 / 128](configs/ds41-tp2-128gib.yaml) |
 | 2 | 64 GiB | 8,192 | [TP2 / 64](configs/ds41-tp2-64gib.yaml) |
 | 1 | 192 GiB | 32,768 | [TP1 / 192](configs/ds41-tp1-192gib.yaml) |
 | 1 | 128 GiB | 16,384 | [TP1 / 128](configs/ds41-tp1-128gib.yaml) |
 | 1 | 64 GiB | 8,192 | [TP1 / 64](configs/ds41-tp1-64gib.yaml) |
 
-The presets fall into three groups. Only the [TP4 / 256](configs/ds41-tp4-256gib.yaml) preset sets both a 4,096-token chunk and `checkpoint-interval: 8192`, so one chunk in two skips and a follow-up resumes from a checkpoint. [TP2 / 192](configs/ds41-tp2-192gib.yaml) and [TP4 / 128](configs/ds41-tp4-128gib.yaml) run a 2,048-token chunk and leave `checkpoint-interval` at the engine default of 2,048, so every chunk ends on a checkpoint boundary and the skip never engages; a follow-up resumes at the start of the conversation's last 2,048-token chunk (measured on the TP4 / 128 preset: 6,078- and 12,078-token follow-ups resumed at 4,096 and 10,240). The remaining six set a 512- or 1,024-token chunk, under the 1,280 the skip needs, so it never engages in them. All nine templates pass Radiance's config parser; only the TP4 / 256 one is measured, and none of the other eight has been benchmarked on cards. The Wave 4 benchmark used a TP4 400K setup with roughly 256 GiB RAM and an expert profile. The templates are not tested memory-fit guarantees; TP1/TP2, lower-RAM TP4, and the 64 GiB profiles in particular remain experimental. Advertised context is the configured ceiling, not verified capacity. The other profiles use disk-backed routed experts and the disk n-gram table, disable speculative decoding, and set small prompt batches. All eight other presets ship with `num-speculative-tokens: 0` and no `expert-profile` line, which is a large part of why two-card users report 30-40 tok/s. To try it today, keep the preset's other settings and add drafting and the profile — `num-speculative-tokens: 5`, `draft-coupling: on`, `draft-verify: traversal`, and `expert-profile: /models/ds41-1214-live-expert-profile-43l.json`, the file in the [Hugging Face repo](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/main). That combination is **not yet measured by us**; measured presets for 1 to 4 cards follow. NVMe can be much slower than RAM on a cold or scattered workload; with a slow drive these configurations may not be practical.
+Five presets are measured on four and two cards - 256, 192 and 128 GiB of host RAM - plus the published TP4 / 256 file, which the release gate measured. The five share one shape: a 4,096-token prompt chunk over `checkpoint-interval: 8192` (a 2,048-token chunk on the two 128 GiB presets), `prefix-resume: nearest`, drafting on at adaptive depth 3, the expert profile pinned, and the vision tower in host RAM. One chunk in two skips on the cells at 192 GiB and above, two in four at 128 GiB.
+
+| Cards | Preset | Context | Sequences | Code tok/s | Prose tok/s | Reasoning tok/s | 16K prefill tok/s | Follow-up 6K / 12K / 26K |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| 4 | [TP4 / 256](configs/ds41-tp4-256gib.yaml) | 400,000 | 16 | 115.7 (weighted) | — | — | 3,558 | 3.61 s / 2.38 s / 3.21 s |
+| 4 | [TP4 / 192](configs/ds41-tp4-192gib.yaml) | 131,072 | 8 | 141.2 | 65.6 | 135.4 | 3,950 | 3.69 s / 2.42 s / 2.97 s |
+| 4 | [TP4 / 128](configs/ds41-tp4-128gib.yaml) | 131,072 | 6 | 139.5 | 65.6 | 135.9 | 4,456 | 3.31 s / 2.35 s / 2.85 s |
+| 2 | [TP2 / 256](configs/ds41-tp2-256gib.yaml) | 131,072 | 6 | 70.5 | 38.1 | 76.7 | 2,081 | 10.96 s / 5.38 s / 6.98 s |
+| 2 | [TP2 / 192](configs/ds41-tp2-192gib.yaml) | 131,072 | 4 | 70.1 | 38.3 | 77.1 | 2,307 | 10.89 s / 5.32 s / 6.93 s |
+| 2 | [TP2 / 128](configs/ds41-tp2-128gib.yaml) | 65,536 | 4 | 71.8 | 39.2 | 78.8 | 1,310 | 11.44 s / 5.31 s / 6.76 s |
+
+The rows: one request at a time, greedy, 400 generated tokens, the fifth repeat of the same prompt, and a single cold 16,000-token prefill; each server started under a memory limit equal to the row's RAM, on four R9700 cards at 210 W, Dec 16, 2026, with `RADIANCE_DS41_CHAIN=1` and no other variable. The follow-up column is the whole second turn (200 generated tokens) on a 6,000-, 12,000- and 26,000-token conversation. The TP4 / 256 row is the release gate's weighted BetterBench number for the file as published, and its 3,558 tok/s is BetterBench's 16K depth, an 11,834-token prompt.
+
+The first request on a new topic is 15 to 40% slower than the fifth repeat until the experts it needs are on the cards: 105 / 56 / 119 tok/s (code / prose / reasoning) on TP4 / 192, 109 / 56 / 119 on TP4 / 128, and 43 / 28 / 48, 43 / 28 / 48 and 44 / 28 / 49 on TP2 / 256, TP2 / 192 and TP2 / 128.
+
+Three things the table shows that the settings do not say out loud. Prose accepts fewer drafts than code: about 1.45 tokens a step against 3.05, which is why prose reads 65 against 141 tok/s on four cards and 38 against 70 on two. A conversation shorter than the 8,192-token interval has no resume point, which is why the 6,000-token follow-up re-reads everything (cached tokens 0 in all of them) while the 12,000- and 26,000-token ones resume at 11,984 and 24,576. And on four cards the RAM tier buys context rather than speed: the three TP4 cells sit within 2.5% of each other because none of them spills an expert to disk.
+
+**Short chats are slower than in the published two-card files.** The published TP2 / 192 wrote a checkpoint every 2,048 tokens, so its 6,078-token follow-up resumed at 4,096 and its reply began after an estimated 1 to 2 s; the new file re-reads all 6,078. On two cards a chat under 8,192 tokens therefore waits about 5 to 6 s before each reply starts (about 2 s on four cards) against an estimated 1 to 2 s before, and the whole second turn with a 200-token reply takes 10.9 s instead of 7.8 s. A longer reply recovers the difference because the new file generates faster - 38 tok/s on prose and 70 on code against about 27 estimated for the old file from its turn totals - and past 8,192 tokens it is quicker again (12,078 tokens: 5.3 s against 7.7 s). The chat-history snapshot that removes the cost is gated and ships in the next update; until then the [TP2 / 192](https://github.com/Pearcenator/RadianceDeepSeek41/blob/a0620c6f/configs/ds41-tp2-192gib.yaml) and [TP2 / 128](https://github.com/Pearcenator/RadianceDeepSeek41/blob/a0620c6f/configs/ds41-tp2-128gib.yaml) files from the morning of Dec 16 are in the repository history for anyone who prefers the old trade, and raising `checkpoint-interval` is not an alternative: nothing above 8,192 was measured with the skip.
+
+Five of the eleven presets in `configs/` carry no figure ([TP4 / 96](configs/ds41-tp4-96gib.yaml), [TP2 / 64](configs/ds41-tp2-64gib.yaml), [TP1 / 192](configs/ds41-tp1-192gib.yaml), [TP1 / 128](configs/ds41-tp1-128gib.yaml), [TP1 / 64](configs/ds41-tp1-64gib.yaml)); they are unchanged: a 512- or 1,024-token chunk, `num-speculative-tokens: 0`, no `expert-profile` line, and no measurement. That combination is a large part of why two-card users report 30-40 tok/s, and the measured TP2 row above - 70.1 tok/s against the 26 tok/s the published TP2 / 192 file generated - is what drafting, the profile and a 4,096-token chunk together are worth. Measured presets for those sizes follow. NVMe can be much slower than RAM on a cold or scattered workload; with a slow drive these configurations may not be practical.
 
 ## Start and check
 

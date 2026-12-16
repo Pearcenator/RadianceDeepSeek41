@@ -17,6 +17,26 @@ Measured speed (TP4, four R9700 cards at 210 W, 256 GiB host RAM, BetterBench 0.
 - The strict RDNA4 ISA audit (`radisa`, zero-spill policy) passes with 0 spills and 0 findings across 948 kernels at the first release, `chain_scalar_audit --check` passes, and the CPU `radmath` tests pass (`scripts/ci/run_radmath_ci.sh`).
 - Wave 5-8 update (2026-12-15): the four kernel units changed since the first release (`libgeneric/gen_glm.hip`, `libr4d/r4d_ar_mhc_pcn.hip`, `libr4d/r4d_ds41_elem.hip`, `libr4d/r4d_ds41_sparse.hip`) pass strict `radisa` with 0 spills across 524 kernels, and `chain_scalar_audit --check` passes (241 chained kernels).
 
+### DeepSeek-V4.1 speed defaults
+
+The DeepSeek-V4.1 plugin now defaults to the speed settings our TP4 gates measured. The plugin declaration note (`DS41 speed settings:`) records all seven states in the declared graph and dashboard notes. Each explicit variable still wins. Start a preset with chaining enabled:
+
+```sh
+RADIANCE_DS41_CHAIN=1 radiance --config configs/ds41-tp4-256gib.yaml
+```
+
+`RADIANCE_DS41_CHAIN=1` is the one setting still set by hand because `libr4d`'s chain gate is process-wide and also changes other plugins served in the same process. It is worth 62.4 tok/s against 58.7 on TP4, one request, no drafting; with drafting on (fixed five drafts) it reads 111.4 tok/s against 99.1 without it. The other six settings need no environment variables:
+
+- `RADIANCE_DS41_STEP_TRIM=7` (off: `0`) trims step operations, identical bytes.
+- `RADIANCE_DS41_AR_PCN4=1` (off: `0`) fuses the four-rank all-reduce into post-collapse norm; TP4 only, identical bytes on exact wire.
+- `RADIANCE_DS41_DEDUP_Q=1` (off: `0`) reuses a projection's quantised activation for the next when recipes match, identical bytes.
+- `RADIANCE_DS41_QKV_MULTI=1` (off: `0`) fuses query and key/value projections for batches of at most 16 tokens.
+- `RADIANCE_DS41_COUPLE_QTEMP=0.95` (old value: `0.6`) sets the coupled DSpark draft sampling temperature; with drafting on, output can differ.
+- `RADIANCE_DS41_DSPARK_CAND=32` (old value: `16`) sets the DSpark Markov walk's candidate count; with drafting on, output can differ.
+- `RADIANCE_DS41_CHAIN=1` (off: `0` or unset) enables chained DS41 decode rows. It stays opt-in because the shared `libr4d` row gate would also change other plugins' launches.
+
+See the [setup guide](DEEPSEEK41_RDNA4.md#speed-settings) for details.
+
 ## Upstream Radiance overview
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.

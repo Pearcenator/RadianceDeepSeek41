@@ -4,6 +4,7 @@
 
 #include "arch_fakes.h"
 
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <string>
@@ -463,13 +464,20 @@ struct StepRun {
     int rc = RAD_OK;
     std::unique_ptr<Kit> dec, pre;
     std::vector<std::unique_ptr<RadCtx>> steps;
-    StepRun(int rank, int world, int64_t max_tok = 64) {
+    StepRun(int rank, int world, int64_t max_tok = 64, bool quant_q = false) {
         Ds41Meta dm(2, false, false, 4);
+        MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
+        if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; }
         b.kv_block = 2;
         ds41_encs(b);
+        if (quant_q) {
+            RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+            b.encs.push_back({ "attn_q_a.weight", i8h });
+            b.encs.push_back({ "attn_kv.weight", i8h });
+        }
         RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
         build.max_tok = max_tok;
-        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+        const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &build); });
         if (rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return; }
         dec = kit(b, { 1, 1 }, {});
         pre = kit(b, {}, { 8 }, 0);
@@ -497,8 +505,9 @@ size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& s
 
 }  // namespace
 
-/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1,
- * every world declares and issues the stock program, and at 1 every world but three still does. At
+/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1
+ * leaves the AR_PCN3 form off (the other speed settings keep their defaults in both runs), and at
+ * 1 every world but three still does. At
  * 1 on three ranks the fused op is declared on the layers a four-rank declare has it on, on every
  * rank (a collective: the attention-zero rank launches it too); the layer before each hands it its
  * MoE all-reduce on every step inside the fused row cap, so such a step issues one launch a fused
@@ -538,7 +547,8 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             tp4[l] = m.layers[(size_t)l].ar_pcn_a != 0;
             /* Wave 4 declares the MoE hand-off's row cap on four ranks too (was 0 there):
              * the next layer's fused op takes it, capped at min(max_tok 64, 96). */
-            const bool hands4 = l + 1 < 4 && m.layers[(size_t)(l + 1)].ar_pcn_a != 0;
+            const bool hands4 = l + 1 < 4 ? m.layers[(size_t)(l + 1)].ar_pcn_a != 0
+                                         : m.ar_pcn_fin != 0;
             CHECK_EQ(m.layers[(size_t)l].moe.ar_out_rows, (int64_t)(hands4 ? 64 : 0));
         }
     }
@@ -620,8 +630,9 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
  * persistent [layers, experts] i32 buffer the routers write by row, and issues what stock does.
  * Bit 1 issues stock's ops in another order: each layer's ffn mix (and the shared gate_up ahead
  * of it) before the router's selection, on a step inside the row bound; a wider prefill keeps
- * stock's order. No bit adds a kind of lint finding, alone or together. */
-TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
+ * stock's order. No bit adds a kind of lint finding, alone or together. All seven bits are the
+ * default; RADIANCE_DS41_STEP_TRIM=0 selects the stock program. */
+TEST(ds41_step_trim_defaults_to_all_bits_and_each_changes_only_its_own_ops) {
     struct TrimEnv {
         explicit TrimEnv(const char* v) {
             if (v) setenv("RADIANCE_DS41_STEP_TRIM", v, 1);
@@ -648,7 +659,7 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
             std::vector<std::string> stock_dec, stock_wide;
             std::set<std::string> stock_lint;
             {
-                TrimEnv env(nullptr);
+                TrimEnv env("0");
                 StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
@@ -663,6 +674,19 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
+            uint64_t default_trim = 0;
+            {
+                TrimEnv env(nullptr);
+                StepRun s(rank, world, 256);
+                REQUIRE_EQ(s.rc, RAD_OK);
+                CHECK(steps_ok(s.steps));
+                default_trim = s.hash();
+                CHECK(default_trim != stock);
+                const auto& m = *deepseek41::models[rank];
+                CHECK_EQ(m.trim, 7);
+                CHECK(m.shared_one != 0);
+                CHECK(s.b.route_table != 0);
+            }
             {
                 TrimEnv env("0");
                 StepRun s(rank, world, 256);
@@ -675,6 +699,7 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 REQUIRE_EQ(s.rc, RAD_OK);
                 CHECK(steps_ok(s.steps));
                 CHECK(s.hash() != stock);
+                if (bits == 7) CHECK_EQ(s.hash(), default_trim);
                 CHECK_EQ(new_lint(s.lint(), stock_lint), (size_t)0);
                 const auto& m = *deepseek41::models[rank];
                 REQUIRE(m.g.n_ff > 0);   /* every rank of this model holds shared width */
@@ -724,6 +749,262 @@ TEST(ds41_step_trim_bits_are_opt_in_and_each_changes_only_its_own_ops) {
                 }
             }
         }
+    }
+}
+
+/* The seven settings our TP4 speed gates ran with are the plugin defaults after this change:
+ * RADIANCE_DS41_STEP_TRIM=7, AR_PCN4=1, DEDUP_Q=1, QKV_MULTI=1, COUPLE_QTEMP=0.95 and DSPARK_CAND=32
+ * turn on with nothing in the environment; RADIANCE_DS41_CHAIN stays opt-in. Every variable still
+ * wins when set, and each of the six defaults has an explicit off value. */
+namespace {
+
+/* Saves and clears the seven speed variables so each case starts with none set, and restores them
+ * after. */
+struct SpeedEnv {
+    struct Saved {
+        const char* name;
+        std::string val;
+        bool set;
+    };
+    std::vector<Saved> saved;
+    SpeedEnv() {
+        for (const char* n : { "RADIANCE_DS41_CHAIN", "RADIANCE_DS41_STEP_TRIM",
+                               "RADIANCE_DS41_AR_PCN4", "RADIANCE_DS41_DEDUP_Q",
+                               "RADIANCE_DS41_QKV_MULTI", "RADIANCE_DS41_COUPLE_QTEMP",
+                               "RADIANCE_DS41_DSPARK_CAND" }) {
+            const char* v = std::getenv(n);
+            saved.push_back({ n, v ? v : "", v != nullptr });
+            unsetenv(n);
+        }
+    }
+    void set(const char* n, const char* v) { setenv(n, v, 1); }
+    ~SpeedEnv() {
+        for (const auto& s : saved) {
+            if (s.set) setenv(s.name, s.val.c_str(), 1);
+            else unsetenv(s.name);
+        }
+    }
+};
+
+struct SpeedDecl {
+    int rc = RAD_OK;
+    bool ar_pcn4 = false, dedup_q = false, qkv_multi = false;
+    int trim = -1, dsp_cand = -1, dsp_dcand = -1;
+    double couple_qtemp = 0.0, op_qtemp = 0.0;
+    bool has_couple = false;
+    std::vector<std::string> notes;
+    uint64_t graph = 0;
+};
+
+/* A declare with the drafter and coupled proposal on, so all seven settings are exercised. */
+SpeedDecl declare_speed(int rank, int world) {
+    Ds41Meta dm(2, false, true, 3);
+    MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
+    if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; }
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx c = ds41_ctx(RAD_BF16, rank, world);
+    c.max_spec = 3;
+    c.draft_coupling = 1;
+    SpeedDecl r;
+    r.rc = deepseek41::declare(&b, mk.meta(), &c);
+    if (r.rc != RAD_OK) return r;
+    const auto& m = *deepseek41::models[rank];
+    r.ar_pcn4 = m.ar_pcn4;
+    r.dedup_q = m.dedup_q;
+    r.qkv_multi = m.qkv_multi;
+    r.trim = m.trim;
+    r.dsp_cand = m.dsp_cand;
+    r.dsp_dcand = (int)m.dsp.cand;
+    r.couple_qtemp = m.couple_qtemp;
+    for (const auto& o : b.ops)
+        if (o.op == "dflash_couple_propose") {
+            r.has_couple = true;
+            r.op_qtemp = pflt(&o, "q_temp");
+        }
+    r.notes = b.notes;
+    r.graph = graph_hash(b);
+    return r;
+}
+
+bool note_has(const SpeedDecl& r, const std::string& text) {
+    for (const auto& n : r.notes)
+        if (n.find(text) != std::string::npos) return true;
+    return false;
+}
+
+int notes_matching(const SpeedDecl& r, const std::string& text) {
+    int n = 0;
+    for (const auto& s : r.notes)
+        if (s.find(text) != std::string::npos) ++n;
+    return n;
+}
+
+}  // namespace
+
+TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
+    for (int world : { 1, 2, 4 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            SpeedEnv env;
+            const SpeedDecl r = declare_speed(rank, world);
+            REQUIRE_EQ(r.rc, RAD_OK);
+            CHECK(r.ar_pcn4);
+            CHECK(r.dedup_q);
+            CHECK(r.qkv_multi);
+            CHECK_EQ(r.trim, 7);
+            CHECK_EQ(r.dsp_cand, 32);
+            CHECK_EQ(r.dsp_dcand, 32);
+            CHECK(std::fabs(r.couple_qtemp - 0.95) < 1e-12);
+            REQUIRE(r.has_couple);
+            CHECK(std::fabs(r.op_qtemp - 0.95) < 1e-12);
+            CHECK_EQ(notes_matching(r, "DS41 speed settings:"), 1);
+            CHECK(note_has(r, "DS41 speed settings: chain off"));
+            CHECK(note_has(r, "step_trim 7"));
+            CHECK(note_has(r, "ar_pcn4 on"));
+            CHECK(note_has(r, "dedup_q on"));
+            CHECK(note_has(r, "qkv_multi on"));
+            CHECK(note_has(r, "couple_qtemp 0.95"));
+            CHECK(note_has(r, "dspark_cand 32"));
+        }
+        {
+            SpeedEnv env;
+            const SpeedDecl base = declare_speed(0, world);
+            REQUIRE_EQ(base.rc, RAD_OK);
+            env.set("RADIANCE_DS41_CHAIN", "1");
+            env.set("RADIANCE_DS41_STEP_TRIM", "7");
+            env.set("RADIANCE_DS41_AR_PCN4", "1");
+            env.set("RADIANCE_DS41_DEDUP_Q", "1");
+            env.set("RADIANCE_DS41_QKV_MULTI", "1");
+            env.set("RADIANCE_DS41_COUPLE_QTEMP", "0.95");
+            env.set("RADIANCE_DS41_DSPARK_CAND", "32");
+            const SpeedDecl r = declare_speed(0, world);
+            REQUIRE_EQ(r.rc, RAD_OK);
+            CHECK_EQ(r.graph, base.graph);
+            CHECK_EQ(r.ar_pcn4, base.ar_pcn4);
+            CHECK_EQ(r.dedup_q, base.dedup_q);
+            CHECK_EQ(r.qkv_multi, base.qkv_multi);
+            CHECK_EQ(r.trim, base.trim);
+            CHECK_EQ(r.dsp_cand, base.dsp_cand);
+            CHECK_EQ(r.dsp_dcand, base.dsp_dcand);
+            CHECK_EQ(r.couple_qtemp, base.couple_qtemp);
+            CHECK_EQ(r.op_qtemp, base.op_qtemp);
+            CHECK(note_has(r, "DS41 speed settings: chain on"));
+        }
+    }
+    /* CHAIN stays opt-in: unset and 0 ask for no chaining, 1 asks for chaining always. */
+    {
+        SpeedEnv env;
+        Ds41Meta dm(2);
+        RadArchProbe pb{};
+        REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
+        CHECK_EQ(pb.chain_pays, RAD_CHAIN_NONE);
+        env.set("RADIANCE_DS41_CHAIN", "0");
+        pb = RadArchProbe{};
+        REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
+        CHECK_EQ(pb.chain_pays, RAD_CHAIN_NONE);
+        env.set("RADIANCE_DS41_CHAIN", "1");
+        pb = RadArchProbe{};
+        REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
+        CHECK_EQ(pb.chain_pays, RAD_CHAIN_ALWAYS);
+    }
+}
+
+TEST(ds41_each_speed_setting_has_a_working_off_switch) {
+    struct Off {
+        const char* env;
+        const char* val;
+        const char* note;
+    };
+    const Off offs[] = {
+        { "RADIANCE_DS41_AR_PCN4", "0", "ar_pcn4 off" },
+        { "RADIANCE_DS41_DEDUP_Q", "0", "dedup_q off" },
+        { "RADIANCE_DS41_QKV_MULTI", "0", "qkv_multi off" },
+        { "RADIANCE_DS41_STEP_TRIM", "0", "step_trim 0" },
+        { "RADIANCE_DS41_COUPLE_QTEMP", "0.6", "couple_qtemp 0.6" },
+        { "RADIANCE_DS41_DSPARK_CAND", "16", "dspark_cand 16" },
+    };
+    {
+        SpeedEnv env;
+        StepRun s(0, 4, 256);
+        REQUIRE_EQ(s.rc, RAD_OK);
+        CHECK(steps_ok(s.steps));
+    }
+    for (const Off& o : offs) {
+        const auto is = [&](const char* n) { return !std::strcmp(o.env, n); };
+        for (int world : { 1, 2, 4 }) {
+            SpeedEnv env;
+            const SpeedDecl base = declare_speed(0, world);
+            REQUIRE_EQ(base.rc, RAD_OK);
+            env.set(o.env, o.val);
+            const SpeedDecl r = declare_speed(0, world);
+            REQUIRE_EQ(r.rc, RAD_OK);
+            CHECK_EQ(r.ar_pcn4, !is("RADIANCE_DS41_AR_PCN4"));
+            CHECK_EQ(r.dedup_q, !is("RADIANCE_DS41_DEDUP_Q"));
+            CHECK_EQ(r.qkv_multi, !is("RADIANCE_DS41_QKV_MULTI"));
+            CHECK_EQ(r.trim, is("RADIANCE_DS41_STEP_TRIM") ? 0 : 7);
+            CHECK_EQ(r.dsp_cand, is("RADIANCE_DS41_DSPARK_CAND") ? 16 : 32);
+            CHECK_EQ(r.dsp_dcand, r.dsp_cand);
+            const double qtemp = is("RADIANCE_DS41_COUPLE_QTEMP") ? 0.6 : 0.95;
+            CHECK(std::fabs(r.couple_qtemp - qtemp) < 1e-12);
+            REQUIRE(r.has_couple);
+            CHECK(std::fabs(r.op_qtemp - qtemp) < 1e-12);
+            CHECK_EQ(notes_matching(r, "DS41 speed settings:"), 1);
+            CHECK(note_has(r, o.note));
+            /* The declare graph changes except for settings that only reorder or pick step
+             * launches (DEDUP_Q everywhere, AR_PCN4 below four ranks). */
+            if (is("RADIANCE_DS41_DEDUP_Q")) CHECK_EQ(r.graph, base.graph);
+            else if (is("RADIANCE_DS41_AR_PCN4") && world != 4) CHECK_EQ(r.graph, base.graph);
+            else CHECK(r.graph != base.graph);
+        }
+        if (is("RADIANCE_DS41_DEDUP_Q")) {
+            /* Decode takes the qkv_multi launch while QKV_MULTI is on, so exercise the
+             * quantiser reuse path with QKV_MULTI=0 and compare DEDUP_Q on against off. */
+            SpeedEnv env;
+            env.set("RADIANCE_DS41_QKV_MULTI", "0");
+            StepRun on(0, 4, 256, true);
+            REQUIRE_EQ(on.rc, RAD_OK);
+            CHECK(steps_ok(on.steps));
+            env.set(o.env, o.val);
+            StepRun off(0, 4, 256, true);
+            REQUIRE_EQ(off.rc, RAD_OK);
+            CHECK(steps_ok(off.steps));
+            CHECK(on.hash() != off.hash());
+        }
+    }
+    /* All old values at once (the settings before this change) and strict numeric parsing. */
+    {
+        SpeedEnv env;
+        for (const Off& o : offs) env.set(o.env, o.val);
+        env.set("RADIANCE_DS41_CHAIN", "0");
+        const SpeedDecl r = declare_speed(0, 4);
+        REQUIRE_EQ(r.rc, RAD_OK);
+        CHECK(!r.ar_pcn4);
+        CHECK(!r.dedup_q);
+        CHECK(!r.qkv_multi);
+        CHECK_EQ(r.trim, 0);
+        CHECK_EQ(r.dsp_cand, 16);
+        CHECK_EQ(r.dsp_dcand, 16);
+        CHECK(std::fabs(r.couple_qtemp - 0.6) < 1e-12);
+        CHECK(std::fabs(r.op_qtemp - 0.6) < 1e-12);
+        CHECK(note_has(r, "chain off"));
+        CHECK(note_has(r, "step_trim 0"));
+        CHECK(note_has(r, "ar_pcn4 off"));
+        CHECK(note_has(r, "dedup_q off"));
+        CHECK(note_has(r, "qkv_multi off"));
+        CHECK(note_has(r, "couple_qtemp 0.6"));
+        CHECK(note_has(r, "dspark_cand 16"));
+    }
+    {
+        SpeedEnv env;
+        env.set("RADIANCE_DS41_DSPARK_CAND", "99");
+        env.set("RADIANCE_DS41_COUPLE_QTEMP", "0");
+        env.set("RADIANCE_DS41_STEP_TRIM", "9");
+        const SpeedDecl r = declare_speed(0, 4);
+        REQUIRE_EQ(r.rc, RAD_OK);
+        CHECK_EQ(r.dsp_cand, 32);
+        CHECK(std::fabs(r.couple_qtemp - 0.95) < 1e-12);
+        CHECK_EQ(r.trim, 1);
     }
 }
 

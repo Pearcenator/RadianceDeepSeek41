@@ -24,6 +24,28 @@ All nine templates passed Radiance's config parser. The Wave 4 benchmark used a 
 2. Run `radiance --config configs/ds41-tp2-128gib.yaml --check` (substitute the chosen file). This validates the file, not device discovery or allocation. Start with an empty GPU, no other large processes, and one short text request. Inspect the startup placement report and logs for allocation success, correct GPU count, KV capacity and file-backed expert placement. Increase context or batch only after measuring peak RAM/VRAM and request latency. If allocation fails, lower batch, sequence count and/or context and inspect pinned host/disk budgets; do not assume more swap will make GPU-pinned memory fit.
 3. To compare with Wave 4, use the original benchmark config and matching expert profile, workload, flags and hardware. Do not compare a disk-backed one-card run directly with the measured four-card result.
 
+## Speed settings
+
+The DeepSeek-V4.1 plugin starts with the speed settings our TP4 gates measured. An unset variable takes the default below; an explicit setting still wins. The plugin declaration note records one line, `DS41 speed settings: ...`, with the state of all seven (shown in `--debug-graph` and the dashboard notes); when chaining is off it says `chain off (RADIANCE_DS41_CHAIN=1 turns it on)`. Start a preset with chaining enabled:
+
+```sh
+RADIANCE_DS41_CHAIN=1 radiance --config configs/ds41-tp4-256gib.yaml
+```
+
+`RADIANCE_DS41_CHAIN=1` stays the one setting set by hand because `libr4d`'s chain gate is process-wide and also changes launches of other plugins served in the same process. It is worth 62.4 tok/s against 58.7 on TP4, one request, no drafting; with drafting on (fixed five drafts) pass b2 with `CHAIN=1` only read 111.4 tok/s against 99.1 for the no-env start.
+
+| Variable | Default | What it changes | Output | How to turn it off or change it |
+|---|---|---|---|---|
+| `RADIANCE_DS41_CHAIN` | off (opt-in; set `1`) | chained launches for DS41 decode rows (GGML linears, lm_head, embedding, routed experts up to 4 tokens, small-form moe_scatter, swiglu_clamped, elementwise, mHC, scored router, sparse attention and indexer) | documented byte-identical to plain launches; our probe checks it | set `0` or unset. It stays opt-in because the `libr4d` row list includes rows other plugins launch, and chaining those would change their launches too. |
+| `RADIANCE_DS41_STEP_TRIM` | `7` | bit mask of step-op trims: `1` runs the shared expert's gate_up under the router's projection at decode, `2` has each layer's router write its own routing-table row (not with the drafter), `4` fills the shared arm's ones plane once a step | identical bytes | set `0` (or clear bits) |
+| `RADIANCE_DS41_AR_PCN4` | on | at four ranks, fuses the all-reduce into `mhc_post_collapse_rmsnorm` (wire exact sums exactly) | identical bytes on `tp-wire: exact` | set `0`; has no effect at TP1, TP2 or TP3 |
+| `RADIANCE_DS41_DEDUP_Q` | on | reuses a projection's quantised activation for the next projection when both have the same recipe, skipping one quantiser launch; applies to decode and prefill at every TP | identical bytes (same quantiser, same input) | set `0` |
+| `RADIANCE_DS41_QKV_MULTI` | on | fuses the query and key/value projections into one `gemm_nt_q_multi` launch for batches of at most 16 tokens | same per-slice linear result; with `CHAIN` on the separate rows use a chained split-K form, so f32 rounding can differ | set `0` |
+| `RADIANCE_DS41_COUPLE_QTEMP` | `0.95` | sampling temperature of the coupled DSpark draft walk (`q_temp`, top 8 of 32 candidates); only with `draft-coupling: on` and a DSpark drafter | draft proposals can change, so drafted sampling can differ; target verification is unchanged; no effect without drafting | set `0.6` (the old stock value) or another positive value |
+| `RADIANCE_DS41_DSPARK_CAND` | `32` | number of head top candidates the DSpark Markov walk scores when proposing drafts (1..32) | draft proposals can change, so drafted sampling can differ; no effect without drafting | set `16` (the old metadata value) or another value 1..32 |
+
+Invalid numeric values for `COUPLE_QTEMP` or `DSPARK_CAND` keep the default. The presets under `configs/` and the compose files need no environment variables for the other six settings; the compose files pass `RADIANCE_DS41_CHAIN=1` by default (set `RADIANCE_DS41_CHAIN=0` in `.env` to turn chaining off), while a direct start command should keep `RADIANCE_DS41_CHAIN=1` as shown above. `RADIANCE_DS41_CED_SKIP` is separate and covered below.
+
 ## Wave 5-8 settings
 
 The [TP4 / 256](configs/ds41-tp4-256gib.yaml) preset carries the Dec 15, 2026 settings. What each one does to the output, measured with greedy log-probability probes against a run without speculative decoding (Dec 15, 2026, four R9700 cards):

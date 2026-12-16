@@ -507,18 +507,24 @@ struct Model {
     bool vl = false;
     int n_stage = 0;
     /* RADIANCE_DS41_AR_PCN3=1: the fused all-reduce + post + collapse at three ranks too
-     * (ar_pcn_world). Unset, the program at every world is the stock one.
+     * (ar_pcn_world). Unset, it declares and issues what stock does.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
     bool ar_pcn3 = false;
-    bool ar_pcn4 = false;
-    bool dedup_q = false;
-    bool qkv_multi = false;
+    /* Tested speed defaults (RADIANCE_DS41_* unset = on); an explicit value still wins, and
+     * RADIANCE_DS41_AR_PCN4=0 / RADIANCE_DS41_DEDUP_Q=0 / RADIANCE_DS41_QKV_MULTI=0 turn each off. */
+    bool ar_pcn4 = true;
+    bool dedup_q = true;
+    bool qkv_multi = true;
     bool idx_short = false;
     bool fuse_conn = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
-     * which changes a byte of the output. Unset or 0, the program is the stock one.
+     * which changes a byte of the output. Default 7 (all bits); 0 is the stock program.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
-    int trim = 0;
+    int trim = 7;
+    /* RADIANCE_DS41_DSPARK_CAND (1..32, default 32) and RADIANCE_DS41_COUPLE_QTEMP (0 < v <= 1e6,
+     * default 0.95): read at declare so the boot note below states their effective values. */
+    int dsp_cand = 32;
+    double couple_qtemp = 0.95;
     /* kTrimOnes: the shared arm's ones plane filled once a step, not once a layer. */
     rad_op shared_one = 0;
 };
@@ -2010,11 +2016,7 @@ static int dsp_config(RadBuilder* b, Model& m, const RadModelMeta* meta, const R
     d.top_k = gi(meta, "dspark.expert_used_count", c.top_k);
     d.rank = gi(meta, "dspark.markov_rank", 0);
     d.noise = gi(meta, "dspark.noise_token_id", -1);
-    d.cand = gi(meta, "dspark.markov_top_k", 16);
-    if (const char* cs = std::getenv("RADIANCE_DS41_DSPARK_CAND")) {
-        const int v = std::atoi(cs);
-        if (v >= 1 && v <= 32) d.cand = v;
-    }
+    d.cand = m.dsp_cand;
     d.taps = gl(meta, "dspark.target_layers");
     std::sort(d.taps.begin(), d.taps.end());
     bool ok = !d.taps.empty() && d.noise >= 0 && d.noise < c.n_vocab && d.rank > 0 && d.rank % 32 == 0 &&
@@ -2569,11 +2571,7 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
                      RAD_DFLASH_COUPLE_MAX_R);
             return RAD_E_UNSUPPORTED;
         }
-        double q_temp = 0.6;
-        if (const char* qs = std::getenv("RADIANCE_DS41_COUPLE_QTEMP")) {
-            const double v = std::atof(qs);
-            if (v > 0.0 && v <= 1e6) q_temp = v;
-        }
+        const double q_temp = m.couple_qtemp;
         d.couple_draws = decl_b(b, nm.f("mtp_couple_draws"), RAD_U32,
                                 { g.max_seqs, (int64_t)RAD_MTP_COUPLE_DRAW_WORDS }, RAD_BUF_PERSIST);
         d.couple_state = decl_b(b, nm.f("mtp_couple_state"), RAD_U32,
@@ -2754,6 +2752,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (const char* s = std::getenv("RADIANCE_DS41_INDEX_SHORT")) m.idx_short = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_FUSE_CONN")) m.fuse_conn = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_STEP_TRIM")) m.trim = std::atoi(s) & 7;
+    if (const char* s = std::getenv("RADIANCE_DS41_DSPARK_CAND")) {
+        const int v = std::atoi(s);
+        if (v >= 1 && v <= 32) m.dsp_cand = v;
+    }
+    if (const char* s = std::getenv("RADIANCE_DS41_COUPLE_QTEMP")) {
+        const double v = std::atof(s);
+        if (v > 0.0 && v <= 1e6) m.couple_qtemp = v;
+    }
     m.release = is_release(meta);
     m.vl = ctx->max_enc_patches > 0;
     m.n_stage = (int)gi(meta, "nextn_predict_layers", 0);
@@ -3016,6 +3022,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 "sources, %lld experts top-%lld, Engram at %zu layers",
              (long long)c.n_layer, (long long)c.hc, (long long)c.window, c.kv_src.size(),
              c.idx_src.size(), (long long)c.n_expert, (long long)c.top_k, c.ple.size());
+    {
+        const char* chain = std::getenv("RADIANCE_DS41_CHAIN");
+        const bool chain_on = chain && !std::strcmp(chain, "1");
+        rad_note(b, "DS41 speed settings: chain %s, step_trim %d, ar_pcn4 %s, dedup_q %s, "
+                    "qkv_multi %s, couple_qtemp %g, dspark_cand %d",
+                 chain_on ? "on" : "off (RADIANCE_DS41_CHAIN=1 turns it on)", m.trim,
+                 m.ar_pcn4 ? "on" : "off",
+                 m.dedup_q ? "on" : "off", m.qkv_multi ? "on" : "off", m.couple_qtemp, m.dsp_cand);
+    }
     if (m.lat_kvf)
         rad_note(b, "KV cache fp8: the compressed latent (E4M3, an E4M3 scale a 16) and the index keys "
                     "(E4M3, a power-of-two scale a 32) as exact entries; the window and the compressor's "
@@ -4024,9 +4039,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
-    /* Chained launches: the decode step's kernels have chained forms, but the gain is measured on
-     * one box only so far (3x R9700, tp 3), so it is opt-in.
-     * shortcut: an environment variable, set chain_pays outright once more boxes confirm it. */
+    /* Chained launches stay opt-in (RADIANCE_DS41_CHAIN=1). libr4d's DS41 chained rows include
+     * moe_scatter_i32, moe_scatter_inv_i32 and token_map_i32, which other plugins that chain
+     * always issue too, and the row flag is process-wide from plugin load; flipping the default
+     * here would change those plugins' launches in a shared process. */
     if (const char* s = std::getenv("RADIANCE_DS41_CHAIN"))
         if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;

@@ -11,6 +11,8 @@ This branch packages the DeepSeek-V4.1-Flash-1214 RDNA4 engine patch with exampl
 
 Use the [RDNA4 setup guide](DEEPSEEK41_RDNA4.md) and [model download](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD). Every file in that table was booted with the container's memory capped at the RAM it names, on the cards it names, and measured; each file's header carries its own figures.
 
+The [what did not work](docs/DEAD-ENDS.md) file lists the speed ideas we measured that did not ship, with numbers, setup and what would justify a retry. Read it before trying one again.
+
 Each preset sets two paths you must edit before the server will start: `model:`, the `.rad` container, and `override-chat-template:`, the `deepseek41-1214-minja.jinja` file that sits beside the container in the [Hugging Face repo](https://huggingface.co/Pearcenator/DeepSeek-V4.1-Flash-1214-YOCO-RCO-IQR-V4-RAD/tree/main). The container carries no chat template of its own, so without that file `/v1/chat/completions` answers 501 with `no chat template in this container`. A path that does not exist is refused at boot instead, with `--override-chat-template <path>: cannot read the file`, and an empty file is refused the same way.
 
 ### Upgrading from the Dec 16 a.m. build

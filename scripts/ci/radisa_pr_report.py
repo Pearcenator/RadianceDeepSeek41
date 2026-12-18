@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import re
@@ -188,6 +189,10 @@ _META_INT_FIELDS = (
     ".sgpr_spill_count",
     ".max_flat_workgroup_size",
 )
+# Seconds each unit's device compile and each radisa check may take. libr4d/r4d_ds41_ggml.hip needs
+# more than the old fixed 300 s at -O3 -S (about 8 min on one idle core at v2.10.1); the pass rules
+# are unchanged. RADISA_TIMEOUT overrides it for one run.
+_RADISA_TIMEOUT = int(os.environ.get("RADISA_TIMEOUT", "1200"))
 _RADISA_SNIPPET = "<snippet>"  # the pseudo-kernel radisa reports for input with no kernel symbol
 
 
@@ -295,7 +300,7 @@ def _compile_hip_to_gfx1201_asm(
     cmd.extend(extra_flags)
     cmd.extend(["-o", str(out_asm), str(hip_path)])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_RADISA_TIMEOUT)
     if proc.returncode != 0:
         return False, proc.stderr[-2000:], cmd
     return True, "", cmd
@@ -316,7 +321,7 @@ def _run_radisa_check(
     env = dict(os.environ)
     prev_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{suite_dir}:{prev_pp}" if prev_pp else str(suite_dir)
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=300)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=_RADISA_TIMEOUT)
     try:
         report = json.loads(proc.stdout)
     except Exception:
@@ -328,6 +333,156 @@ def _run_radisa_check(
             "findings": [{"severity": "error", "rule": "RADISA_PARSE", "message": proc.stderr[-800:]}],
         }
     return proc.returncode, report, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Opt-in base-report mode (--base-report / RADISA_BASE_REPORT)
+#
+# The strict gate fails every kernel with a VGPR spill or a radisa error. A tree that carries
+# upstream's own spills (v2.10.1 has 353 spilling kernels in the 42 DS41 units) cannot pass it. This
+# mode judges the candidate against the report the same gate wrote for the upstream release:
+#   * a failure the base has too, on the same unit and kernel symbol, is waived "base-identical" when
+#     the candidate is not worse (spill: private bytes and VGPR spills each <= the base's; hazard:
+#     the same rule is in the base kernel's rules);
+#   * a VGPR-spill-only failure that is new or worse is waived "cold" only when every scratch op of
+#     that kernel in the .s sits outside every loop (prologue or epilogue), the hard rule's exemption;
+#   * a "radisa reported a kernel the .s metadata does not list" or "<field> is missing" failure is
+#     waived "base-identical" only when the base report lists the very same message (same unit, same
+#     kernel, same field): a parse gap that the release has too, not something the candidate changed;
+#   * anything else (a new symbol, a new rule, more bytes, a spill inside a loop, no scratch op found
+#     to prove it cold, any other failure kind) stays a gate failure.
+# Without the option nothing here runs and the gate is the strict gate.
+# ---------------------------------------------------------------------------
+
+_BASE_REPORT_SCHEMA = "radisa-pr-gate/2"
+
+
+def _load_base_report(path: str) -> Tuple[Dict[Tuple[str, str], Dict[str, Any]], str, frozenset]:
+    """Read a base radisa_pr_report.json. `path` may be the JSON, a stage2_summary.md or its directory.
+
+    Returns ({(unit, kernel_full): row}, sha256 of the JSON, the set of failure messages). Raises ValueError when the report is
+    missing, is not a radisa-pr-gate/2 report, or lists no kernels (an empty base proves nothing).
+    """
+    p = Path(path)
+    if p.is_dir():
+        cands = [p / "isa" / "radisa_pr_report.json", p / "radisa_pr_report.json"]
+    elif p.suffix == ".json":
+        cands = [p]
+    else:
+        cands = [p.parent / "isa" / "radisa_pr_report.json", p.parent / "radisa_pr_report.json"]
+    js = next((c for c in cands if c.is_file()), None)
+    if js is None:
+        raise ValueError(f"no radisa_pr_report.json for base report {path} (looked at {', '.join(map(str, cands))})")
+    raw = js.read_bytes()
+    try:
+        doc = json.loads(raw)
+    except ValueError as e:
+        raise ValueError(f"base report {js} is not JSON: {e}") from e
+    if not isinstance(doc, dict) or doc.get("schema") != _BASE_REPORT_SCHEMA:
+        raise ValueError(f"base report {js} is not a {_BASE_REPORT_SCHEMA} report")
+    rows = {(r["unit"], r["kernel_full"]): r for r in doc.get("kernels", []) or []
+            if not r.get("host_only") and r.get("kernel_full")}
+    if not rows:
+        raise ValueError(f"base report {js} lists no kernels")
+    return rows, hashlib.sha256(raw).hexdigest(), frozenset(m for m in doc.get("failures", []) or [] if isinstance(m, str))
+
+
+def _int_or_none(v: Any) -> Optional[int]:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _scratch_ops_vs_loops(asm_lines: Sequence[str], kname: str) -> Optional[Tuple[List[int], List[int]]]:
+    """For kernel `kname` in a gfx1201 .s: (1-based lines of every scratch_* op, those inside a loop).
+
+    A loop is the line range [target label, branch] of a backward s_branch / s_cbranch_*. Returns None
+    when the kernel's label or its .Lfunc_end cannot be found.
+    """
+    lo = next((i for i, l in enumerate(asm_lines) if l.startswith(kname + ":")), None)
+    if lo is None:
+        return None
+    hi = next((i for i in range(lo + 1, len(asm_lines)) if asm_lines[i].startswith(".Lfunc_end")), None)
+    if hi is None:
+        return None
+    labels: Dict[str, int] = {}
+    for i in range(lo, hi):
+        m = re.match(r"^(\.?[A-Za-z_][\w.$]*):", asm_lines[i])
+        if m:
+            labels[m.group(1)] = i
+    loops: List[Tuple[int, int]] = []
+    ops: List[int] = []
+    for i in range(lo, hi):
+        line = asm_lines[i]
+        m = re.match(r"^\s+s_(?:branch|cbranch_\w+)\s+(\S+)", line)
+        if m and m.group(1) in labels and labels[m.group(1)] <= i:
+            loops.append((labels[m.group(1)], i))
+        elif re.match(r"^\s+scratch_(?:store|load)", line):
+            ops.append(i)
+    return [i + 1 for i in ops], [i + 1 for i in ops if any(a <= i <= b for a, b in loops)]
+
+
+def _classify_against_base(
+    raw_failures: Sequence[Dict[str, Any]],
+    rows: Sequence[Dict[str, Any]],
+    base: Dict[Tuple[str, str], Dict[str, Any]],
+    u_results: Sequence[Dict[str, Any]],
+    base_msgs: frozenset = frozenset(),
+) -> Tuple[List[str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split raw failures into (gate failure messages, base-identical waivers, cold-spill waivers)."""
+    cand = {(r["unit"], r["kernel_full"]): r for r in rows if not r.get("host_only")}
+    asm_path = {r["unit"]: r.get("asm_path") for r in u_results if r.get("compile_ok")}
+    asm_cache: Dict[str, List[str]] = {}
+    gate: List[str] = []
+    identical: List[Dict[str, Any]] = []
+    cold: List[Dict[str, Any]] = []
+    for f in raw_failures:
+        unit, kname, kind = f["key"]
+        c, b = cand.get((unit, kname)), base.get((unit, kname))
+        short = _shorten_kernel_name(kname)
+        if c is not None and kind == "spill":
+            cp, cv = _int_or_none(c.get("private_bytes")), _int_or_none(c.get("vgpr_spills"))
+            bp, bv = (_int_or_none(b.get("private_bytes")), _int_or_none(b.get("vgpr_spills"))) if b else (None, None)
+            if None not in (cp, cv, bp, bv) and bv > 0 and cp <= bp and cv <= bv:
+                identical.append({"unit": unit, "kernel": kname, "short": short, "kind": "spill",
+                                  "detail": f"{cp}B/{cv} (base {bp}B/{bv})", "msg": f["msg"]})
+                continue
+            ap = asm_path.get(unit)
+            if ap is not None and cv is not None and cv > 0:
+                if unit not in asm_cache:
+                    asm_cache[unit] = Path(ap).read_text(encoding="utf-8", errors="replace").split("\n")
+                got = _scratch_ops_vs_loops(asm_cache[unit], kname)
+                if got is not None and got[0] and not got[1]:
+                    base_txt = f"base {bp}B/{bv}" if b else "no base kernel"
+                    cold.append({"unit": unit, "kernel": kname, "short": short, "kind": "spill",
+                                 "detail": (f"{cp}B/{cv} ({base_txt}), {len(got[0])} scratch ops at .s lines "
+                                            f"{','.join(map(str, got[0]))}, none inside a loop"),
+                                 "scratch_lines": got[0], "msg": f["msg"]})
+                    continue
+        elif kind == "not-in-asm" or kind.startswith("meta:"):
+            if f["msg"] in base_msgs:
+                identical.append({"unit": unit, "kernel": kname, "short": short, "kind": kind,
+                                  "detail": "same message in base", "msg": f["msg"]})
+                continue
+        elif b is not None and kind.startswith("hazard:") and kind[len("hazard:"):] in (b.get("err_rules") or []):
+            rule = kind[len("hazard:"):]
+            identical.append({"unit": unit, "kernel": kname, "short": short, "kind": kind,
+                              "detail": f"{rule} (also in base)", "msg": f["msg"]})
+            continue
+        gate.append(f["msg"])
+    return gate, identical, cold
+
+
+def _base_ref_text(verdict: str, label: str, sha: str,
+                   identical: Sequence[Dict[str, Any]], cold: Sequence[Dict[str, Any]]) -> str:
+    """The text the lane tool copies into its receipt and build.ok (plain lines, no JSON needed)."""
+    lines = [f"radisa {verdict} base-ref {label}",
+             f"radisa-base-report-sha256 {sha}",
+             f"radisa-waived base-identical {len(identical)} cold-spill {len(cold)}"]
+    lines += [f"radisa-waived base-identical {w['unit']}::{w['short']} {w['kind']} {w['detail']}" for w in identical]
+    lines += [f"radisa-waived cold-spill {w['unit']}::{w['short']} {w['detail']}" for w in cold]
+    return "\n".join(lines) + "\n"
 
 
 def _rdna4_waves_per_simd(vgprs: int) -> int:
@@ -613,12 +768,28 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
                 })
         return rows, failures, cc_entries, u_results
 
-    all_rows, raw_failures, compile_commands_entries, _ = _audit_units(radiance_dir, hip_files, out_dir)
+    base_report_arg = (args.base_report or "").strip()
+    base_rows: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    base_sha = ""
+    base_msgs: frozenset = frozenset()
+    if base_report_arg:
+        try:
+            base_rows, base_sha, base_msgs = _load_base_report(base_report_arg)
+        except ValueError as e:
+            print(f"[radisa-gate] FAIL: unusable base report: {e}", file=sys.stderr)
+            return 2
+    all_rows, raw_failures, compile_commands_entries, unit_results = _audit_units(radiance_dir, hip_files, out_dir)
 
     pre_existing_failures: List[str] = []
     gate_failures: List[str] = []
+    waived_identical: List[Dict[str, Any]] = []
+    waived_cold: List[Dict[str, Any]] = []
+    base_label = (args.base_label or "").strip() or base_report_arg
     base_ref = (args.base_ref or "").strip()
-    if raw_failures and base_ref and not re.fullmatch(r"0+", base_ref):
+    if base_report_arg:
+        gate_failures, waived_identical, waived_cold = _classify_against_base(
+            raw_failures, all_rows, base_rows, unit_results, base_msgs)
+    elif raw_failures and base_ref and not re.fullmatch(r"0+", base_ref):
         rev_proc = subprocess.run(
             ["git", "-c", "safe.directory=*", "-C", str(radiance_dir), "rev-parse", "--verify", base_ref],
             capture_output=True, text=True,
@@ -688,6 +859,13 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
         "pre_existing_failures": pre_existing_failures,
         "kernels": all_rows,
     }
+    if base_report_arg:
+        report_json.update({
+            "base_report": base_label,
+            "base_report_sha256": base_sha,
+            "waived_base_identical": waived_identical,
+            "waived_cold": waived_cold,
+        })
     (out_dir / "radisa_pr_report.json").write_text(json.dumps(report_json, indent=2) + "\n", encoding="utf-8")
 
     # Build Markdown summary table
@@ -729,11 +907,22 @@ def cmd_isa_gate(args: argparse.Namespace) -> int:
         if len(pre_existing_failures) > 25:
             md_lines.append(f"- ... ({len(pre_existing_failures) - 25} more)")
         md_lines.append("")
+    if base_report_arg:
+        md_lines.append(f"#### Judged against base report `{base_label}` (sha256 {base_sha[:16]}): "
+                        f"{len(waived_identical)} base-identical and {len(waived_cold)} cold-spill failure(s) waived")
+        for w in waived_cold:
+            md_lines.append(f"- cold: {w['unit']}::{w['short']}: {w['detail']}")
+        md_lines.append("")
     if gate_failures:
         md_lines.append("#### Failures")
         for gf in gate_failures:
             md_lines.append(f"- {gf}")
         md_lines.append("")
+
+    if base_report_arg:
+        (out_dir / "base_ref_waived.txt").write_text(
+            _base_ref_text("FAIL" if gate_failures else "PASS", base_label, base_sha, waived_identical, waived_cold),
+            encoding="utf-8")
 
     md_text = "\n".join(md_lines) + "\n"
     if args.summary_md:
@@ -769,6 +958,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_isa.add_argument("--jobs", type=int, default=4)
     p_isa.add_argument("--extra-flag", action="append", default=[])
     p_isa.add_argument("--base-ref", default="")
+    p_isa.add_argument("--base-report", default=os.environ.get("RADISA_BASE_REPORT", ""),
+                       help="judge against this base radisa_pr_report.json (or its stage2_summary.md / directory) "
+                            "instead of failing every spill: failures the base has are waived (env RADISA_BASE_REPORT)")
+    p_isa.add_argument("--base-label", default=os.environ.get("RADISA_BASE_LABEL", ""),
+                       help="how to name the base report in the receipt (default: the path given)")
     p_isa.add_argument("hip_files", nargs="*")
 
     args = ap.parse_args(argv)

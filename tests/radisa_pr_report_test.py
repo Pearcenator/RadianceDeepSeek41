@@ -9,6 +9,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -50,8 +51,13 @@ SNIPPET = {
 
 
 class IsaGateTest(unittest.TestCase):
-    def run_gate(self, units):
-        """units: {relative .hip path: (.s text, radisa report)}. Returns (rc, report json, markdown, stderr)."""
+    def run_gate(self, units, base=None, base_via_env=False):
+        """units: {relative .hip path: (.s text, radisa report)}. Returns (rc, report json, markdown, stderr).
+
+        base: a base radisa_pr_report.json (dict, or raw text) to pass as --base-report (or as env
+        RADISA_BASE_REPORT when base_via_env); the lane's base_ref_waived.txt is left in self.waived_txt.
+        """
+        self.waived_txt = None
         with tempfile.TemporaryDirectory() as tmp:
             src, out = Path(tmp) / "src", Path(tmp) / "out"
             by_stem = {}
@@ -74,11 +80,27 @@ class IsaGateTest(unittest.TestCase):
             argv = ["isa-gate", "--radiance-dir", str(src), "--suite-dir", str(src), "--clangxx", "/none/clang++",
                     "--rocm-include", str(src), "--out-dir", str(out), "--summary-md", str(md),
                     *[str(src / rel) for rel in units]]
+            env = {}
+            if base is not None:
+                bp = Path(tmp) / "base" / "isa" / "radisa_pr_report.json"
+                bp.parent.mkdir(parents=True)
+                bp.write_text(base if isinstance(base, str) else json.dumps(base))
+                summary = bp.parent.parent / "stage2_summary.md"  # the receipt path the lane names
+                summary.write_text("base\n")
+                if base_via_env:
+                    env = {"RADISA_BASE_REPORT": str(summary), "RADISA_BASE_LABEL": "/lane/base/stage2_summary.md"}
+                else:
+                    argv[1:1] = ["--base-report", str(summary), "--base-label", "/lane/base/stage2_summary.md"]
             err = io.StringIO()
-            with patch.object(rpr, "_compile_hip_to_gfx1201_asm", fake_compile), \
+            with patch.dict(os.environ, env), \
+                    patch.object(rpr, "_compile_hip_to_gfx1201_asm", fake_compile), \
                     patch.object(rpr, "_run_radisa_check", fake_radisa), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
                 rc = rpr.main(argv)
+            waived = out / "base_ref_waived.txt"
+            self.waived_txt = waived.read_text() if waived.exists() else None
+            if base is None:
+                self.assertFalse(waived.exists(), "no base report: no waiver file")
             return rc, json.loads((out / "radisa_pr_report.json").read_text()), md.read_text(), err.getvalue()
 
     @classmethod
@@ -170,6 +192,163 @@ class IsaGateTest(unittest.TestCase):
         self.assertEqual(sorted({r["unit"] for r in rep["kernels"]}), ["lib/k.hip", "libr4d/r4d_ar_entry.hip"])
         self.assertEqual((rep["kernels_checked"], len(rep["host_only_units"])), (1, 1))
         self.assertIn("Units compiled on CPU (`--offload-arch=gfx1201`):** 2", md)
+
+
+    # ---- opt-in base-report mode: judge against the upstream release's own report -------------------
+
+    UNIT = "lib/k.hip"
+
+    @staticmethod
+    def spill_meta(private, vgpr):
+        return dict(FULL_META, **{".vgpr_spill_count": vgpr, ".private_segment_fixed_size": private})
+
+    @staticmethod
+    def base_rep(private=0, vgpr=0, err_rules=(), unit=UNIT, name=KERNEL):
+        row = {"unit": unit, "kernel_full": name, "kernel_short": SHORT, "private_bytes": str(private),
+               "vgpr_spills": str(vgpr), "sgpr_spills": "0", "err_rules": list(err_rules), "warn_rules": []}
+        return {"schema": "radisa-pr-gate/2", "status": "FAIL", "kernels": [row], "failures": ["x"]}
+
+    def scratch_s(self, in_loop):
+        """one_kernel.gfx1201.s with scratch ops: the store before the loop and the load after it (cold,
+        as in the real kpar prologue/epilogue), or both ops between the loop label and its back-edge."""
+        body = ("\ts_load_b64 s[0:1], s[0:1], 0x0\n"
+                + ("" if in_loop else "\tscratch_store_b32 off, v14, off\n")
+                + ".LBB0_1:                                ; =>This Inner Loop Header: Depth=1\n"
+                + ("\tscratch_store_b32 off, v14, off\n\tscratch_load_b32 v14, off, off\n" if in_loop else "")
+                + "\tv_add_nc_u32_e32 v0, 1, v0\n"
+                + "\ts_cbranch_scc1 .LBB0_1\n"
+                + ("" if in_loop else "\tscratch_load_b32 v14, off, off\n")
+                + "\ts_endpgm\n")
+        old = "\ts_load_b64 s[0:1], s[0:1], 0x0\n\tv_mov_b32_e32 v0, 0\n\ts_endpgm\n"
+        self.assertIn(old, self.kernel_s)
+        return self.kernel_s.replace(old, body)
+
+    def gate_spill(self, base, private=8, vgpr=1, in_loop=False, **kw):
+        return self.run_gate({self.UNIT: (self.scratch_s(in_loop), report(kernel_rep(self.spill_meta(private, vgpr))))},
+                             base=base, **kw)
+
+    def test_base_mode_off_keeps_the_strict_gate(self):
+        rc, rep, md, _ = self.gate_spill(None)
+        self.assertEqual(rc, 1)
+        self.assertIn("unexpected scratch spill (private=8B, vgpr_spills=1, sgpr_spills=0)", rep["failures"][0])
+        for key in ("base_report", "base_report_sha256", "waived_base_identical", "waived_cold"):
+            self.assertNotIn(key, rep)
+        self.assertNotIn("Judged against base report", md)
+
+    def test_base_mode_waives_a_failure_the_base_has_too(self):
+        # valid case: the same kernel spills the same 8B/1 in the base, so the candidate adds nothing
+        rc, rep, md, _ = self.gate_spill(self.base_rep(8, 1), in_loop=True)  # even inside a loop
+        self.assertEqual((rc, rep["status"], rep["failures"]), (0, "PASS", []), rep["failures"])
+        self.assertEqual([(w["kind"], w["detail"]) for w in rep["waived_base_identical"]],
+                         [("spill", "8B/1 (base 8B/1)")])
+        self.assertEqual(rep["waived_cold"], [])
+        self.assertEqual(rep["base_report"], "/lane/base/stage2_summary.md")
+        self.assertEqual(len(rep["base_report_sha256"]), 64)
+        lines = self.waived_txt.splitlines()
+        self.assertEqual(lines[0], "radisa PASS base-ref /lane/base/stage2_summary.md")
+        self.assertIn(f"radisa-waived base-identical {self.UNIT}::{SHORT} spill 8B/1 (base 8B/1)", lines)
+        self.assertIn("radisa-waived base-identical 1 cold-spill 0", lines)
+        self.assertIn("Judged against base report `/lane/base/stage2_summary.md`", md)
+
+    def test_base_mode_env_var_equals_the_argument(self):
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 1), base_via_env=True)
+        self.assertEqual(rc, 0, rep["failures"])
+        self.assertEqual(rep["base_report"], "/lane/base/stage2_summary.md")
+
+    def test_base_mode_waives_a_hazard_the_base_has_and_fails_a_new_one(self):
+        haz = lambda rule: report(kernel_rep(findings=[{"rule": rule, "severity": "error", "message": "m", "pc": 1}]))
+        rc, rep, _, _ = self.run_gate({self.UNIT: (self.kernel_s, haz("CHAIN_MISSING_DCACHE_INV"))},
+                                      base=self.base_rep(err_rules=["CHAIN_MISSING_DCACHE_INV"]))
+        self.assertEqual(rc, 0, rep["failures"])
+        self.assertEqual(rep["waived_base_identical"][0]["kind"], "hazard:CHAIN_MISSING_DCACHE_INV")
+        # invalid case: a rule the base kernel does not have (the base has a different one, or none)
+        for base_rules in (["VALU_TRANS_USE_HAZARD"], []):
+            rc, rep, _, _ = self.run_gate({self.UNIT: (self.kernel_s, haz("CHAIN_MISSING_DCACHE_INV"))},
+                                          base=self.base_rep(err_rules=base_rules))
+            self.assertEqual(rc, 1)
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertEqual(rep["failures"], [f"{self.UNIT}::{SHORT}: ISA hazard(s): CHAIN_MISSING_DCACHE_INV"])
+            self.assertTrue(self.waived_txt.startswith("radisa FAIL base-ref"))
+
+    def test_base_mode_fails_a_worse_spill_inside_a_loop(self):
+        # invalid case: 12B/2 against the base's 8B/1, with the scratch ops inside the loop
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 1), private=12, vgpr=2, in_loop=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["failures"], [f"{self.UNIT}::{SHORT}: unexpected scratch spill "
+                                          "(private=12B, vgpr_spills=2, sgpr_spills=0)"])
+        self.assertEqual((rep["waived_base_identical"], rep["waived_cold"]), ([], []))
+
+    def test_base_mode_waives_a_worse_spill_only_when_every_scratch_op_is_cold(self):
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 1), private=12, vgpr=2, in_loop=False)
+        self.assertEqual(rc, 0, rep["failures"])
+        self.assertEqual(rep["waived_base_identical"], [])
+        (w,) = rep["waived_cold"]
+        self.assertEqual(len(w["scratch_lines"]), 2)
+        self.assertIn("12B/2 (base 8B/1)", w["detail"])
+        self.assertIn("none inside a loop", w["detail"])
+        self.assertIn(f"radisa-waived cold-spill {self.UNIT}::{SHORT} 12B/2 (base 8B/1)", self.waived_txt)
+        # a kernel the base does not have at all is judged the same way
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 1, name="_Z5otherPf"), in_loop=False)
+        self.assertEqual(rc, 0, rep["failures"])
+        self.assertIn("no base kernel", rep["waived_cold"][0]["detail"])
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 1, name="_Z5otherPf"), in_loop=True)
+        self.assertEqual(rc, 1)
+
+    def test_base_mode_does_not_waive_what_it_cannot_prove(self):
+        # the spill is real but the .s has no scratch op to place: not provably cold
+        rc, rep, _, _ = self.run_gate({self.UNIT: (self.kernel_s, report(kernel_rep(self.spill_meta(8, 1))))},
+                                      base=self.base_rep(0, 0))
+        self.assertEqual(rc, 1, "a spill with no scratch op in the .s is not provably cold")
+        # the base spills less in bytes only: private bytes alone make it worse
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 2), private=12, vgpr=2, in_loop=True)
+        self.assertEqual(rc, 1)
+        # a failure that is neither a spill nor a hazard is never waived, even for a base kernel
+        meta = dict(FULL_META, **{".vgpr_spill_count": None})
+        asm = self.kernel_s.replace("    .vgpr_spill_count: 0\n", "")
+        rc, rep, _, _ = self.run_gate({self.UNIT: (asm, report(kernel_rep(meta)))}, base=self.base_rep())
+        self.assertEqual(rc, 1)
+        self.assertIn(".vgpr_spill_count is missing", rep["failures"][0])
+
+    def test_base_mode_waives_a_metadata_gap_only_when_the_base_reports_the_same_message(self):
+        # the rel_dec_score_loaded case: a field radisa and the .s both lack, in base and candidate alike
+        asm = self.kernel_s.replace("    .vgpr_spill_count: 0\n", "")
+        units = {self.UNIT: (asm, report(kernel_rep(dict(FULL_META, **{".vgpr_spill_count": None}))))}
+        msg = f"{self.UNIT}::{SHORT}: .vgpr_spill_count is missing in radisa's report and in the .s metadata"
+        same = dict(self.base_rep(), failures=[msg])
+        rc, rep, _, _ = self.run_gate(units, base=same)
+        self.assertEqual(rc, 0, rep["failures"])
+        self.assertEqual([(w["kind"], w["detail"]) for w in rep["waived_base_identical"]],
+                         [("meta:.vgpr_spill_count", "same message in base")])
+        # invalid case: the base lists other messages (another field, another kernel, none): the candidate's is new
+        for other in ([msg.replace("vgpr", "sgpr")], [msg.replace(SHORT, "other")], []):
+            rc, rep, _, _ = self.run_gate(units, base=dict(self.base_rep(), failures=other))
+            self.assertEqual(rc, 1, other)
+            self.assertEqual(rep["failures"], [msg])
+
+    def test_base_mode_unit_missing_from_the_base_is_all_new(self):
+        rc, rep, _, _ = self.gate_spill(self.base_rep(8, 1, unit="lib/other.hip"), in_loop=True)
+        self.assertEqual(rc, 1)
+
+    def test_base_mode_refuses_an_unusable_base_report(self):
+        for bad in ("not json", json.dumps({"schema": "other", "kernels": []}),
+                    json.dumps({"schema": "radisa-pr-gate/2", "kernels": []})):
+            rc, _, _, err = self._run_bad_base(bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("unusable base report", err)
+
+    def _run_bad_base(self, bad):
+        """run_gate reads the output files after the run; an unusable base returns before they exist."""
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "b.json"
+            base.write_text(bad)
+            src = Path(tmp) / "src" / "lib" / "k.hip"
+            src.parent.mkdir(parents=True)
+            src.write_text("// fixture\n")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = rpr.main(["isa-gate", "--base-report", str(base), "--radiance-dir", tmp, "--suite-dir", tmp,
+                               "--clangxx", "/none/clang++", "--out-dir", str(Path(tmp) / "out"), str(src)])
+        return rc, None, None, err.getvalue()
 
 
 if __name__ == "__main__":

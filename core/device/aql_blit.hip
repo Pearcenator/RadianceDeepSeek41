@@ -332,7 +332,7 @@ extern "C" int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, 
     const unsigned by = (unsigned)(height < 65535 ? height : 65535);
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch | width)) {
         const uint64_t w16 = width / 16;
-        if (rad_dev_chain_enabled())
+        if (rad_dev_chain_enabled() && height <= 64)
             hipLaunchKernelGGL(r4dchain_copy2d16, dim3(blocks_for(w16, kThreads), by),
                                dim3(kThreads), 0, s, (const u32x4*)src, (u32x4*)dst, spitch / 16,
                                dpitch / 16, w16, height);

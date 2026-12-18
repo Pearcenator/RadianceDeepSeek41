@@ -19,7 +19,6 @@ namespace {
  * The column range is also split over blocks, since decode has one token. Neither change touches
  * the sum: each column's slots are still summed in ascending order within one block. */
 constexpr uint32_t kGatherSlots = 64;
-constexpr uint32_t kGatherCols  = 8;
 /* When small, the inverse permutation is built in this kernel and the two prepass kernels are not
  * launched. A block owns one token, so it scans `sorted` for entries in [t*top_k, (t+1)*top_k),
  * giving exactly the table `inv` would hold. Every block repeats the scan, so the launcher caps it
@@ -28,6 +27,7 @@ constexpr uint32_t kGatherCols  = 8;
  *
  * `sorted == nullptr` selects the prepass path, used at prefill. */
 constexpr uint32_t kGatherSelfT = 512;
+constexpr uint32_t kGatherCols  = 8;
 
 template <bool F32>
 __device__ float gather_weight(const void* ew, size_t i) {
@@ -35,16 +35,13 @@ __device__ float gather_weight(const void* ew, size_t i) {
     else return bf16_to_f32(((const uint16_t*)ew)[i]);
 }
 template <bool F32>
-__device__ __forceinline__ float gather_mac(float w, float x, float acc) {
-    if constexpr (F32) return fmaf(w, x, acc);
-    else return acc + w * x;
+__device__ __forceinline__ float gather_mac(float wj, float x, float acc) {
+    if constexpr (F32) return fmaf(wj, x, acc);
+    else return acc + wj * x;
 }
 /* The body, over the block's two shared tables, which the kernel that calls it owns: a function
  * because a block past the last token returns at once, and a chained block must still add to its
- * queue's counter (r4d_chain.h).
- *
- * `TOPK` fixes top_k at compile time (0: the argument's), and `COLS` is the columns a lane: 1 for
- * the scalar form, `kGatherCols` (8, one 16-byte uint4 load/store) for top_k = 8, 10, 16. */
+ * queue's counter (r4d_chain.h). */
 #define R4D_MG_PARAMS                                                                            \
     const uint16_t* __restrict__ ye, const void* __restrict__ ew,                                \
     const int32_t* __restrict__ inv, uint16_t* __restrict__ y, uint32_t M, uint32_t n,           \
@@ -96,11 +93,14 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
             }
             const uint16_t g = f32_to_bf16(acc);
             if (!sh) { y[(size_t)t * y_ld + c] = g; continue; }
+            /* The shared arm, folded with the unfused pair's two narrows: `scale_rows` reads the
+             * gather as bf16 and narrows its own product before adding. */
             const uint16_t p = f32_to_bf16(bf16_to_f32(sh[(size_t)t * sh_ld + c]) * gate);
             y[(size_t)t * y_ld + c] = f32_to_bf16(bf16_to_f32(p) + bf16_to_f32(g));
         }
     } else {
-        static_assert(COLS == kGatherCols && COLS == 8 && TOPK != 0, "eight-column uint4 form");
+        static_assert(COLS == kGatherCols && COLS == 8, "the eight-column form is a uint4");
+        static_assert(TOPK != 0, "the eight-column form has top_k fixed at compile time");
         const uint32_t ng = n / COLS;
         for (uint32_t g = blockIdx.y * NTHR + threadIdx.x; g < ng; g += NTHR * gridDim.y) {
             const uint32_t c = g * COLS;
@@ -110,9 +110,9 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
 #pragma unroll
             for (uint32_t j = 0; j < TOPK; ++j) {
                 const int32_t i = cached ? s_i[j] : inv[t * k + j];
-                lv[j] = i >= 0;
-                wj[j] = cached ? s_w[j] : gather_weight<F32>(ew, (size_t)t * ew_ld + j);
-                yv[j] = make_uint4(0, 0, 0, 0);
+                lv[j]    = i >= 0;
+                wj[j]    = cached ? s_w[j] : gather_weight<F32>(ew, (size_t)t * ew_ld + j);
+                yv[j]    = make_uint4(0, 0, 0, 0);
                 if (lv[j]) yv[j] = *(const uint4*)(ye + (size_t)i * ye_ld + c);
             }
             const uint4 shv = sh ? *(const uint4*)(sh + (size_t)t * sh_ld + c) : make_uint4(0, 0, 0, 0);
@@ -125,8 +125,10 @@ __device__ __forceinline__ void gather_body(R4D_MG_PARAMS, int32_t* s_i, float* 
                 const uint32_t d[4] = { yv[j].x, yv[j].y, yv[j].z, yv[j].w };
 #pragma unroll
                 for (uint32_t q = 0; q < 4; ++q) {
-                    acc[2 * q]     = gather_mac<F32>(wj[j], bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)), acc[2 * q]);
-                    acc[2 * q + 1] = gather_mac<F32>(wj[j], bf16_to_f32((uint16_t)(d[q] >> 16)), acc[2 * q + 1]);
+                    acc[2 * q]     = gather_mac<F32>(wj[j], bf16_to_f32((uint16_t)(d[q] & 0xFFFFu)),
+                                                     acc[2 * q]);
+                    acc[2 * q + 1] = gather_mac<F32>(wj[j], bf16_to_f32((uint16_t)(d[q] >> 16)),
+                                                     acc[2 * q + 1]);
                 }
             }
             const uint32_t s[4] = { shv.x, shv.y, shv.z, shv.w };

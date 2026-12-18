@@ -52,6 +52,11 @@ typedef struct RadKVStream {
     int64_t  slots;
     /* The whole mirror's bytes, every layer. */
     int64_t  host_bytes;
+    /* Covered-mode decode (docs/KV-STREAMING.md §3.10): 1 when this step's selection can name
+     * only blocks whose bytes sit at their identity slot -- every table id below `slots`, with
+     * the ring's identity intact since the last hand-off that restamped it -- so the resolve
+     * may be skipped and `sel`'s block ids are already the slots the attention reads. */
+    int64_t  covered;
 } RadKVStream;
 
 typedef struct RadKVGroupBatch {
@@ -1086,10 +1091,12 @@ int32_t* rad_route_counts(RadCtx* c, int layer, int64_t n_expert);
  * `parts` names, for each of the next layer's experts, the weights its unit is made of (at most
  * four, e.g. the gate-up matrix and its scales and the down matrix and its scales), as the routed
  * GEMMs read them through weight tables; 0 where an expert has fewer or none. An expert is
- * prefetched only where each of its weights is in exactly one table and all of them sit in one pool
- * slot. The arrays must outlive the context; the core reads the routing counts only to rank and
- * count, never to choose an expert's bytes. `layer` is the next layer's index as rad_route_report
- * and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd] bf16. */
+ * prefetched only where each of its weights is in one or two tables (two ops may read one run, e.g.
+ * a fused and an unfused form of a projection; every entry naming the slot is redirected) and they
+ * sit in one pool slot. The arrays must outlive the context; the core reads the routing counts only
+ * to rank and count, never to choose an expert's bytes. `layer` is the next layer's index as
+ * rad_route_report and rad_expert_prefetch_step name it; `router` is its router, [n_expert, n_embd]
+ * bf16. */
 typedef struct RadPrefetchNext {
     int               layer;
     rad_weight        router;

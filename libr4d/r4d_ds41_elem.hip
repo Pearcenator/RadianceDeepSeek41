@@ -28,6 +28,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -44,6 +45,11 @@ namespace {
  * waits are r4d_chain_wait_vec where tests/chain_scalar_audit.py finds no scalar load behind it. */
 bool ds_chain(const RadArgs* a, long rows) {
     return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
+}
+
+bool pf_small_on() {
+    const char* v = std::getenv("RADIANCE_DS41_PF_SMALL");
+    return !(v && v[0] == '0' && v[1] == '\0');
 }
 
 /* ==================================================================== libref's scalar rules */
@@ -1015,6 +1021,115 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     if (CH::on) r4d_chain_done();
 }
 
+/* Prefill fast path for mhc_mix: the same waves, rows, column order and unfused adds as
+ * mix_split_kernel, with the chunk's R x 1024 h values converted to float once into LDS instead of
+ * every wave reloading and re-converting the same bf16 rows from global. */
+template <int HC, int R, int WV, int TS, class CH>
+__global__ __launch_bounds__(32 * WV) void mix_split_lds_kernel(const uint16_t* h, long hp,
+                                                                const float* fn, long fp,
+                                                                float* part, int width, int chunks,
+                                                                long rows) {
+    if (CH::on) r4d_chain_wait();
+    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
+    __shared__ float sh[R][kMixCols];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
+    const int c0 = chunk * kMixCols;
+    const float* wr[JW];
+#pragma unroll
+    for (int q = 0; q < JW; ++q) {
+        const int j = wave + WV * q;
+        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+    }
+    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
+        const long r0 = g * R;
+        const int nr = (int)(rows - r0 < R ? rows - r0 : R);
+        constexpr int UNITS = R * (kMixCols / 8);
+#pragma unroll 1
+        for (int u = threadIdx.x; u < UNITS; u += 32 * WV) {
+            const int r = u / (kMixCols / 8);
+            const int off = (u - r * (kMixCols / 8)) * 8;
+            const int col = c0 + off;
+            if (r < nr && col < width) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(h + (r0 + r) * hp + col);
+                sh[r][off + 0] = ds_bf((uint16_t)(raw.x & 0xffffu));
+                sh[r][off + 1] = ds_bf((uint16_t)(raw.x >> 16));
+                sh[r][off + 2] = ds_bf((uint16_t)(raw.y & 0xffffu));
+                sh[r][off + 3] = ds_bf((uint16_t)(raw.y >> 16));
+                sh[r][off + 4] = ds_bf((uint16_t)(raw.z & 0xffffu));
+                sh[r][off + 5] = ds_bf((uint16_t)(raw.z >> 16));
+                sh[r][off + 6] = ds_bf((uint16_t)(raw.w & 0xffffu));
+                sh[r][off + 7] = ds_bf((uint16_t)(raw.w >> 16));
+            } else {
+                sh[r][off + 0] = 0.0f;
+                sh[r][off + 1] = 0.0f;
+                sh[r][off + 2] = 0.0f;
+                sh[r][off + 3] = 0.0f;
+                sh[r][off + 4] = 0.0f;
+                sh[r][off + 5] = 0.0f;
+                sh[r][off + 6] = 0.0f;
+                sh[r][off + 7] = 0.0f;
+            }
+        }
+        __syncthreads();
+        float acc[JW + 1][R];
+#pragma unroll
+        for (int q = 0; q <= JW; ++q)
+#pragma unroll
+            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
+        auto walk = [&](auto full, auto sq) {
+            constexpr bool FULL = decltype(full)::value, SQ = decltype(sq)::value;
+#pragma unroll 1
+            for (int t0 = 0; t0 < kMixCols / 32; t0 += TS) {
+                float v[TS][R], w[TS][JW];
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+                    const int col = c0 + (t0 + u) * 32 + lane;
+                    const bool in = FULL || col < width;
+                    const int cc = in ? col : 0;
+                    const int ri = (t0 + u) * 32 + lane;
+#pragma unroll
+                    for (int r = 0; r < R; ++r) v[u][r] = sh[r][ri];
+#pragma unroll
+                    for (int q = 0; q < JW; ++q) {
+                        const float x = wr[q][cc];
+                        w[u][q] = in ? x : 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < TS; ++u) {
+#pragma unroll
+                    for (int q = 0; q < JW; ++q)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[q][r] += v[u][r] * w[u][q];
+                    if (SQ)
+#pragma unroll
+                        for (int r = 0; r < R; ++r) acc[JW][r] += v[u][r] * v[u][r];
+                }
+            }
+        };
+        const bool full = c0 + kMixCols <= width, sq = wave == MIX % WV;
+        if (full) {
+            if (sq) walk(std::true_type{}, std::true_type{});
+            else walk(std::true_type{}, std::false_type{});
+        } else {
+            if (sq) walk(std::false_type{}, std::true_type{});
+            else walk(std::false_type{}, std::false_type{});
+        }
+#pragma unroll
+        for (int q = 0; q <= JW; ++q) {
+            const int j = q < JW ? wave + WV * q : MIX;
+            if (q < JW ? j >= MIX : !sq) continue;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float s = r4d_wave_sum(acc[q][r]);
+                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
+            }
+        }
+        __syncthreads();
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 #define DS_MIX_FINISH_PARAMS                                                                       \
     const float* part, int chunks, MixOut o, long rows
 template <int HC>
@@ -1134,15 +1249,30 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
         // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
+        bool lds = false;
+        int rc = 0;
+        if constexpr (HC == 4) {
+            if (pf_small_on() && rows >= 64 && (o.width % kMixCols) == 0 &&
+                (h.stride[0] % 8) == 0 && (((uintptr_t)h.data) & 15) == 0) {
+                rc = R4D_CH_EMIT(chain, stream, (mix_split_lds_kernel<HC, RB, 8, 4, CH>),
+                                 dim3((unsigned)chunks, grid_rows((rows + RB - 1) / RB)), dim3(256),
+                                 0, (const uint16_t*)h.data, (long)h.stride[0],
+                                 (const float*)fn.data, (long)fn.stride[0], part, o.width,
+                                 (int)chunks, rows);
+                lds = true;
+            }
+        }
+        if (!lds) {
 #define MIX_SPLIT(RS, TS)                                                                          \
     R4D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
                 dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
                 (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
                 (long)fn.stride[0], part, o.width, (int)chunks, rows)
-        const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
-                       : rows <= 24 ? MIX_SPLIT(RM, 4)
-                                    : MIX_SPLIT(RB, 4);
+            rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
+                 : rows <= 24 ? MIX_SPLIT(RM, 4)
+                              : MIX_SPLIT(RB, 4);
 #undef MIX_SPLIT
+        }
         if (rc < 0) return rc;
         return R4D_CH_EMIT(chain, stream, (mix_finish_kernel<HC, CH>), dim3(fin), dim3(128), 0,
                            (const float*)part, (int)chunks, o, rows);
@@ -1941,6 +2071,76 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
     if (CH::on) r4d_chain_done();
 }
 
+/* Prefill fast path for rope_rows_roundtrip at block 32: one thread handles 8 adjacent bf16
+ * columns (one 16-byte load/store), so each gptj pair is local and a 32-column quantization group
+ * is four consecutive lanes. Every element's rope and rounding arithmetic is the old kernel's, in
+ * the same order; the max over 32 nonnegative finite values is bitwise independent of reduction
+ * tree order (fmaxf is exact and the inputs are normalized non-NaN), so the 4-lane local max over
+ * 8 values each gives the same scale bits as the old 32-lane xor tree. */
+template <class CH>
+__global__ __launch_bounds__(256) void rope_rt_vec_kernel(uint16_t* x, long xp, int n, long rows,
+                                                          FzRope r, int fmt, int sc) {
+    if (CH::on) r4d_chain_wait();
+    const long tid = (long)blockIdx.x * 256 + threadIdx.x;
+    const long col0 = tid * 8;
+    const bool in = col0 < n;
+    const int hh = (int)(col0 / r.hd), d0 = (int)(col0 - (long)hh * r.hd - r.off);
+    const bool rot = in && d0 >= 0 && d0 < 2 * r.half;
+    for (long g = blockIdx.y; g * 8 < rows; g += gridDim.y) {
+        const long m0 = g * 8;
+#pragma unroll 1
+        for (int rr = 0; rr < 8; ++rr) {
+            const long m = m0 + rr;
+            if (m >= rows) break;
+            uint16_t* row = x + m * xp;
+            const long p = r.pos[m * r.ps];
+            if (in) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(row + col0);
+                const uint16_t h[8] = {
+                    (uint16_t)(raw.x & 0xffffu), (uint16_t)(raw.x >> 16),
+                    (uint16_t)(raw.y & 0xffffu), (uint16_t)(raw.y >> 16),
+                    (uint16_t)(raw.z & 0xffffu), (uint16_t)(raw.z >> 16),
+                    (uint16_t)(raw.w & 0xffffu), (uint16_t)(raw.w >> 16)};
+                float v[8];
+                if (rot && p >= 0 && p < r.tab_rows) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int i = (d0 >> 1) + j;
+                        const float c = r.cs[p * r.cp + (long)i * r.cst];
+                        const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];
+                        const float va = ds_bf(h[2 * j]), vb = ds_bf(h[2 * j + 1]);
+                        v[2 * j] = ds_bf(ds_bf16(va * c - vb * sn));
+                        v[2 * j + 1] = ds_bf(ds_bf16(va * sn + vb * c));
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) v[j] = ds_bf(h[j]);
+                }
+                float amax = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float a = fabsf(v[j]);
+                    a = a == a ? a : 0.0f;
+                    amax = j == 0 ? a : fmaxf(amax, a);
+                }
+                amax = fmaxf(amax, r4d_xor_lane<1>(amax));
+                amax = fmaxf(amax, r4d_xor_lane<2>(amax));
+                const float scale = block_scale(amax, fmt, sc);
+                uint16_t o[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] = ds_bf16(roundtrip(v[j], scale, fmt));
+                uint4 out;
+                out.x = (uint32_t)o[0] | ((uint32_t)o[1] << 16);
+                out.y = (uint32_t)o[2] | ((uint32_t)o[3] << 16);
+                out.z = (uint32_t)o[4] | ((uint32_t)o[5] << 16);
+                out.w = (uint32_t)o[6] | ((uint32_t)o[7] << 16);
+                *reinterpret_cast<uint4*>(row + col0) = out;
+            }
+        }
+    }
+    if (CH::on) r4d_chain_done();
+}
+
 /* mhc_collapse_rmsnorm: rmsnorm's grid and width. A thread owns columns i = tid + k*THR (the norm's
  * own split), collapses each (the streams from zero in order, collapse_kernel's sum), stores it and
  * folds the stored bf16 into the sum of squares in that order. Loads go out a batch of kFzCols
@@ -2465,10 +2665,17 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
         q.n_p = a->n_p + 1;
         return quant_rt_body(&q, stream);
     }
-    const dim3 grid((unsigned)((n + 255) / 256), grid_rows(M));
     uint16_t* xd = (uint16_t*)x.data;
     const long xp = (long)x.stride[0];
     const bool chain = ds_chain(a, M);
+    if (pf_small_on() && M >= 64 && block == 32 && (n % 2048) == 0 && (r.hd % 8) == 0 &&
+        (r.off % 8) == 0 && ((2 * r.half) % 8) == 0 && (xp % 8) == 0 &&
+        (((uintptr_t)xd) & 15) == 0) {
+        const dim3 vg((unsigned)((n + 2047) / 2048), grid_rows((M + 7) / 8));
+        return R4D_CH_EMIT(chain, stream, (rope_rt_vec_kernel<CH>), vg, dim3(256), 0, xd, xp,
+                           (int)n, M, r, fmt, sc);
+    }
+    const dim3 grid((unsigned)((n + 255) / 256), grid_rows(M));
 #define FZ_RRT(B)                                                                                  \
     case B:                                                                                        \
         return R4D_CH_EMIT(chain, stream, (rope_rt_kernel<B, CH>), grid, dim3(256), 0, xd, xp,     \

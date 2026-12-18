@@ -19,6 +19,7 @@ memory:
   host-mib: 233472
 models:
   deepseek-v4.1-flash:
+    aliases: [deepseek41, deepseek-v4.1-flash-1214]
     model: /models/deepseek-v4.1-flash-1214-yoco-rco-u2fast.rad
     # The chat template file sits beside the container in the Hugging Face repo; without it
     # /v1/chat/completions answers 501 and this setting's path must exist at boot.
@@ -28,6 +29,7 @@ models:
     tp-wire: exact
     placement: expert_tiered
     embedding-placement: ram
+    vision-tower-placement: ram     # read once per image; on the card it costs 926 MiB of VRAM
     ngram-placement: disk
     host-pool-mib: 77824
     weights-disk-tier: false
@@ -54,6 +56,18 @@ models:
     draft-depth-stop: 0
     draft-depth-min: 3
     draft-depth-max: 3
-    # Supply a matching expert profile before comparing to the Wave 4 benchmark.
-    # expert-profile: /models/ds41-1214-live-expert-profile-43l.json
+    # The decode-hot expert profile (15,729 entries over 43 layers). It sits beside the model in the
+    # Hugging Face repo. The key is active, so the file must exist at boot: a missing file stops the boot.
+    expert-profile: /models/ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245
+    # Trim the expert slab's standing reserve (30 shadow slots in place of 90, kept-free floor 8):
+    # about 27 more slab slots a card for resident experts. Placement only, output bit-exact.
+    # Measured Dec 17 2026 on four cards, ABBA/BAAB against these keys off, with max-num-seqs 8 and
+    # host-pool-mib 79106: decode step 22.55 ms against 22.79 ms (-1.1%), expert hit rate +0.30 pt,
+    # outputs identical in all 13 pair checks.
+    place-shadow-slots: 8
+    place-turnover-floor: 8
+    # Defaults for requests that set none of their own.
+    temp: 1.0
+    top-p: 0.95
+    top-k: 20

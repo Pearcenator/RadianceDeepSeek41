@@ -186,9 +186,9 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
     out->slot        = e.card >= 0 ? e.card : (e.slot >= 0 ? e.slot : 0);
     out->prompt_len  = (int32_t)r->prompt.size();
     out->think_after = (int32_t)st.think_after;
-    out->open        = r->sp.reasoning.open;
-    out->close       = r->sp.reasoning.close;
-    out->known       = r->sp.reasoning.known() ? 1 : 0;
+    out->open        = r->sp.reasoning.n_open > 1 ? -1 : r->sp.reasoning.open;
+    out->close       = r->sp.reasoning.n_close > 1 ? -1 : r->sp.reasoning.close;
+    out->known       = (r->sp.reasoning.known() && r->sp.reasoning.n_close <= 1) ? 1 : 0;
     ReasoningCount rc;
     rc.start(r->sp.reasoning);
     const int64_t end_pos = e.is_prefill ? ((int64_t)e.ctx_len + (int64_t)e.n_tokens)

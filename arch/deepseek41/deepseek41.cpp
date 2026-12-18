@@ -302,9 +302,18 @@ struct Layer {
     rad_weight e_mult = 0, e_vsz = 0, e_off = 0, e_kv = 0, e_gate = 0;
     /* ops, in issue order */
     rad_op e_ids = 0, e_emb = 0, e_copy = 0, e_gemm = 0, e_gate_op = 0, e_back = 0;
+    /* Over several ranks, a one-token step's GEMM over this rank's block of the weight's rows and
+     * the all_gather that lays the blocks out in ekv (Model::e_cols). */
+    rad_weight e_kv_rows = 0;
+    rad_op e_gemm1 = 0, e_gath = 0;
     /* This Engram layer's row ids [T, heads]: one buffer a layer, since step() writes every
      * layer's ids before the first block runs (see there). */
     rad_buf ids = 0;
+    /* The prompt after this chunk, hashed by the same ngram_ids (engram_ahead_on above). */
+    rad_buf ids_ahead = 0;
+    /* This layer's gathered rows when the gather runs on a thread (engram_async_on): both
+     * layers' gathers start at the same flush, so they cannot share m.emb. 0 = use m.emb. */
+    rad_buf emb = 0;
     rad_op mix_a = 0, col_a = 0, norm_a = 0;
     rad_op q_a = 0, q_an = 0, q_b = 0, q_rope = 0, qkv_multi = 0, qkv_multi_q = 0, qb_multi = 0, qb_multi_q = 0;
     bool qkv_multi_has_c = false;
@@ -400,6 +409,7 @@ struct Dsp {
     rad_weight fc = 0, main_norm = 0, norm = 0, mk1 = 0, mk2 = 0;
     rad_op c_tab = 0, c_fc = 0, c_norm = 0, sizing = 0;
     rad_op embed = 0, embed_ar = 0, expand = 0, pre0 = 0, pre1 = 0, shared_one = 0, q_tab = 0, poff_op = 0, apos_op = 0;
+    rad_op head_qa = 0, head_cast = 0;   /* an IQ8R head's quantiser and cast (head_iq8r_declare) */
     rad_op contract = 0, fnorm = 0, cn_fin = 0, pcn_fin = 0, ar_pcn_fin = 0, gather = 0, head = 0, topk = 0, pgather = 0, merge = 0, select = 0,
            couple = 0;
     /* The full-vocabulary walk (dspark-walk; dsp_walk_form). world > 1: a
@@ -425,8 +435,13 @@ struct IqrQOp {
     int64_t K  = 0;
 };
 
-/* RADIANCE_DS41_STEP_TRIM's bits (Model::trim). */
+/* The step's trims (Model::trim), none of which changes a byte of the output: the shared arm's first
+ * stage goes under the router's projection (MoeQ::sh_router_rows), each layer's router writes its
+ * own row of the routing table, and the shared arm's ones plane is filled once a step instead of once
+ * a layer. Declare applies step_trims (RADIANCE_DS41_STEP_TRIM overrides); a test sets 0 for the
+ * untrimmed program. pearce: kTrimShRouter is ours (2.10 dropped it); default is all three bits. */
 enum { kTrimShRouter = 1, kTrimRouteTable = 2, kTrimOnes = 4 };
+static int step_trims = kTrimShRouter | kTrimRouteTable | kTrimOnes;
 
 struct Model {
     Names nm{};
@@ -456,8 +471,12 @@ struct Model {
     rad_buf kvs = 0, stage = 0, page = 0, bpos = 0, nc = 0, pooled = 0, lat = 0, latn = 0,
             ik = 0, ikn = 0;
     rad_buf iq = 0, iw = 0, score = 0, keep = 0, sel = 0, cs_a = 0, cs_b = 0;
-    rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0;
+    rad_buf ctok = 0, emb = 0, embd = 0, ekv = 0, ekv_part = 0;
     rad_buf final_hidden = 0, logit_input = 0, logits = 0;
+    /* An IQ8R head (headq_declare): its own wide-group int8 pair, a bf16 GEMM output and the f32 cast. */
+    bool head_iq8r = false;
+    rad_buf head_q8 = 0, head_s8 = 0, head_bf = 0;
+    rad_op head_qa = 0, head_cast = 0;
     ActQ act{};
     MoeQ::Wire mw{};
     MoeQ::Config moe_cfg0{};
@@ -506,10 +525,14 @@ struct Model {
      * the tower keeps vision_config in its metadata but carries neither, and serves text. */
     bool vl = false;
     int n_stage = 0;
-    /* RADIANCE_DS41_AR_PCN3=1: the fused all-reduce + post + collapse at three ranks too
-     * (ar_pcn_world). Unset, it declares and issues what stock does.
-     * shortcut: an environment variable read at declare; a config key if it becomes the default. */
-    bool ar_pcn3 = false;
+    /* Over several ranks a one-token step row-shards each Engram projection (buffers()): a rank
+     * computes its block of the (hc + 1) * D output columns, e_n of them, from its own block of the
+     * weight's rows into ekv_part, and a row-interleaved all_gather lays the blocks out as ekv's
+     * row. Every block is e_cols wide; where the ranks do not split the width into whole 16-byte
+     * words (three ranks), e_cols rounds up to 16 columns, the last rank computes the e_n < e_cols
+     * columns left, and ekv's rows end in world * e_cols - (hc + 1) * D columns nothing reads.
+     * Wider steps run the replicated projection. 0 at one rank. */
+    int64_t e_cols = 0, e_n = 0;
     /* Tested speed defaults (RADIANCE_DS41_* unset = on); an explicit value still wins, and
      * RADIANCE_DS41_AR_PCN4=0 / RADIANCE_DS41_DEDUP_Q=0 / RADIANCE_DS41_QKV_MULTI=0 turn each off. */
     bool ar_pcn4 = true;
@@ -518,7 +541,7 @@ struct Model {
     bool idx_short = false;
     bool fuse_conn = false;
     /* RADIANCE_DS41_STEP_TRIM: a bit for each trim of the step's op program (kTrim*), none of
-     * which changes a byte of the output. Default 7 (all bits); 0 is the stock program.
+     * which changes a byte of the output. Default 7 (all bits: step_trims); 0 is the stock program.
      * shortcut: an environment variable read at declare; a config key if it becomes the default. */
     int trim = 7;
     /* RADIANCE_DS41_DSPARK_CAND (1..32, default 32) and RADIANCE_DS41_COUPLE_QTEMP (0 < v <= 1e6,
@@ -600,8 +623,10 @@ static const char* ckpt_name(const char* declared) {
  * (pool, norm, angles, the index key's and the latent's norm/rope/round trip and stores): their
  * declared row range is pinned at m.work, so each keeps the kernel that m.work selects while step()
  * issues them over ceil(T / ratio) + sequences rows, the most work items qsa_work can fill. A row's
- * bytes then don't depend on how many rows run. The index key GEMM is declared unpinned: its split
- * rule follows its rows, so it stays at m.work. */
+ * bytes then don't depend on how many rows run. The index key GEMM is declared unpinned and issued
+ * over the same rows: a bf16 GEMM's rows are byte-identical to one another (one WMMA per 16 K in
+ * ascending order into each of the split's slices, the slices summed in order from zero) and its
+ * split count comes from N and K, not from the rows, so its rows keep their bytes too. */
 static thread_local bool t_pin_rows = false;
 static int64_t m_lo(int64_t rows) { return t_pin_rows ? rows : 1; }
 struct PinRows {
@@ -647,14 +672,16 @@ static rad_weight wts(RadBuilder* b, const Geom& g, const char* name, uint32_t d
  * so (a GGUF weight, imported as its type's planes; rad_ggml.h), declared at the codes' dtype and
  * read by gemm_nt_ggml, else bf16. A block's values run along k, so k and a column span must cut
  * whole blocks. With `shard` and a world above one, this rank holds [lo, hi) of the split
- * dimension. */
+ * dimension. With `src`, the weight is a second view of the one declared as `src` and is read from
+ * that weight's entry in the model, so it needs no entry or name map of its own. */
 static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64_t k,
                      RadWeightGroup grp, int shard = RAD_SHARD_NONE, int64_t lo = 0, int64_t hi = 0,
-                     bool mapped = false, int access = RAD_ACCESS_PER_TOKEN) {
-    if (!mapped && map_copy(b, name, ckpt_name(name)) != RAD_OK) return 0;
+                     bool mapped = false, int access = RAD_ACCESS_PER_TOKEN,
+                     const char* src = nullptr) {
+    if (!mapped && !src && map_copy(b, name, ckpt_name(name)) != RAD_OK) return 0;
     RadEncoding e{};
     int64_t blk = 0;
-    const bool known = weight_enc(b, name, &e);
+    const bool known = weight_enc(b, src ? src : name, &e);
     /* Block fp8 and MXFP4 have no GEMM in this build: such a weight is refused by name rather than
      * declared at a dtype it is not stored at. */
     if (const char* gone = known ? linear_retired(e) : nullptr) {
@@ -696,14 +723,16 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
         if (suffix) base.resize(base.size() - 6);
         const char* sn = m.nm.f("%s.scale", base.c_str());
         const bool rowf = form != W8hForm::None && linear_w8h_rowf(e);
-        const bool two = form != W8hForm::None && linear_w8h_scale2(e);
+        /* IQ8R (`i8 * u8[1x256] * bf16[1x*] / fwht128`, a head): scale and scale.1, the scale at u8 */
+        const bool iq8r = form != W8hForm::None && linear_is_iq8r(e);
+        const bool two = (form != W8hForm::None && linear_w8h_scale2(e)) || iq8r;
         const char* sv = wnh ? "scale,zero" : rowf ? "scale,scale.col" : two ? "scale,scale.1" : "scale";
         const uint32_t sdt = wnh ? (uint32_t)RAD_F16 : rowf ? (uint32_t)RAD_F32
-                           : two ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
+                           : two ? (uint32_t)(iq8r ? RAD_U8 : RAD_F8E4M3) : (uint32_t)RAD_BF16;
         const bool logical = wnh || rowf || two;
-        const rad_weight w = decl_view(b, name, nullptr, cv, e.plane[0].dtype, { n, k }, access,
+        const rad_weight w = decl_view(b, name, src, cv, e.plane[0].dtype, { n, k }, access,
                                        split ? shard : RAD_SHARD_NONE, grp);
-        const rad_weight ws = decl_view(b, sn, name, sv, sdt,
+        const rad_weight ws = decl_view(b, sn, src ? src : name, sv, sdt,
                                         { n, logical ? k : k / RAD_SCALE_GROUP }, access,
                                         split ? shard : RAD_SHARD_NONE, grp);
         if (!w || !ws) {
@@ -730,8 +759,8 @@ static rad_weight lw(RadBuilder* b, Model& m, const char* name, int64_t n, int64
                 split_ggml && shard == RAD_SHARD_COL ? " of a slice" : "");
         return 0;
     }
-    const rad_weight w = decl_w(b, name, ty ? ggml_codes_dtype(e) : (uint32_t)RAD_BF16, { n, k },
-                                access, split_ggml ? shard : RAD_SHARD_NONE, grp);
+    const rad_weight w = decl_view(b, name, src, nullptr, ty ? ggml_codes_dtype(e) : (uint32_t)RAD_BF16,
+                                   { n, k }, access, split_ggml ? shard : RAD_SHARD_NONE, grp);
     if (!w) {
         fprintf(stderr, "radiance: deepseek41: weight %s refused\n", name);
         return 0;
@@ -789,6 +818,54 @@ static void lin_issue(RadCtx* x, Model& m, rad_op h, int64_t rows, RadOperand a,
         return;
     }
     RAD_ISSUE_N(x, h, rows, a, RAD_W(w), y);
+}
+
+/* An IQ8R head (`i8 * u8[1x256] * bf16[1x*] / fwht128`, libquant's output.weight): logits_gemm has
+ * no row for it, so it is read the way ernie55's is -- a rotated int8 activation pair at the wide
+ * scale group, gemm_nt_q at i8a8h into a bf16 buffer, then a cast to the f32 logits. A head stored
+ * any other way declares exactly the ops it always did. */
+static bool head_is_iq8r(RadBuilder* b, Model& m) {
+    RadEncoding e{};
+    return weight_enc(b, m.nm.f("output.weight"), &e) && linear_is_iq8r(e);
+}
+/* The most rows one launch of an IQ8R head takes. libr4d serves the wide-group i8a8h GEMM at M <= 64
+ * (gemm_iq8r_nt_m16) or at any M but only for N % 128 (gemm_iq8r_tiled), and the head's N is the vocab
+ * shard (129,280 / 4 = 32,320 at TP4, 64 past a multiple of 128). A head declared over more rows has
+ * a band, M in (64, rows], with no device kernel, and the engine refuses to start (published16:
+ * 16 seqs x 6 = 96 trunk logit rows, 80 for the drafter). So the quantiser, GEMM and cast are declared
+ * at M <= 64 and issued in slices of at most that many rows, rows [first, first + n) of every buffer
+ * (brow_slice); a step of 64 or fewer rows issues exactly one of each, on the whole-buffer operands. */
+static constexpr int64_t kHeadSliceRows = 64;
+/* rows rows of `x` through the head into the f32 `y`; the pair and the bf16 output are m.head_*. */
+static int head_iq8r_declare(RadBuilder* b, Model& m, int64_t rows, rad_buf x, rad_buf y,
+                             rad_op* qa, rad_op* gemm, rad_op* cast) {
+    const int64_t D = m.c.n_embd, V = m.g.n_vocab, R = std::min(rows, kHeadSliceRows);
+    *qa = op(b, "had_quant_act_i8g",
+             { RAD_RANGE("M", 1, R), RAD_INT("n", D), RAD_INT("group", RAD_I8_GROUP_WIDE),
+               RAD_STR("dtype", "bf16") },
+             {}, { x }, { m.head_q8, m.head_s8 });
+    *gemm = op(b, "gemm_nt_q",
+               { RAD_RANGE("M", 1, R), RAD_INT("N", V), RAD_INT("K", D),
+                 RAD_INT("group", RAD_I8_GROUP_WIDE), RAD_STR("dtype", "i8a8h") },
+               { m.head, m.wsc.at(m.head) }, { m.head_q8, m.head_s8 }, { m.head_bf });
+    *cast = cast_op(b, R, V, "bf16", "f32", m.head_bf, y);
+    return *qa && *gemm && *cast ? RAD_OK : RAD_E_INVAL;
+}
+/* Issue it: the quantiser, the GEMM, the cast, once for each slice of at most kHeadSliceRows rows of
+ * `in` [N, n_embd] into `out` [N, n_vocab]. The first slice's operands are the whole-buffer ones
+ * (brow_slice at row 0 is brows), so a step of 64 rows or fewer is issued as it always was. */
+static void head_iq8r_issue(RadCtx* x, const Model& m, rad_op qa, rad_op gemm, rad_op cast, int64_t N,
+                            rad_buf in, rad_buf out) {
+    const int64_t D = m.c.n_embd, V = m.g.n_vocab;
+    for (int64_t first = 0; first < N; first += kHeadSliceRows) {
+        const int64_t n = std::min(kHeadSliceRows, N - first);
+        const RadOperand aq = brow_slice(m.head_q8, first, n, D),
+                         as = brow_slice(m.head_s8, first, n, D / RAD_I8_GROUP_WIDE),
+                         bf = brow_slice(m.head_bf, first, n, V);
+        RAD_ISSUE_N(x, qa, n, brow_slice(in, first, n, D), aq, as);
+        RAD_ISSUE_N(x, gemm, n, aq, as, RAD_W(m.head), RAD_W(m.wsc.at(m.head)), bf, RAD_NONE, RAD_NONE);
+        RAD_ISSUE_N(x, cast, n, bf, brow_slice(out, first, n, V));
+    }
 }
 
 static rad_op rmsnorm(RadBuilder* b, const Model& m, int64_t rows, rad_weight w, int64_t n,
@@ -915,10 +992,12 @@ static void dsp_context_span(const Cfg& c, const RadBatch* batch, int64_t* r0_ou
     }
 }
 
-/* The worlds the fused form below runs at: four, and three where opted in on the exact wire (the
- * three-rank row has no lossy form, and its fold is the three-rank all_reduce's). */
+/* The worlds the fused form below runs at: four, and three on the exact wire (the three-rank row
+ * has no lossy form, and its fold is the three-rank all_reduce's). A test clears ar_pcn3 for the
+ * separate all-reduce at three ranks. */
+static bool ar_pcn3 = true;
 static bool ar_pcn_world(const Model& m) {
-    return m.g.world == 4 || (m.g.world == 3 && m.ar_pcn3 && m.g.wire_exact);
+    return m.g.world == 4 || (m.g.world == 3 && ar_pcn3 && m.g.wire_exact);
 }
 
 /* Four-rank all_reduce fused into mhc_post_collapse_rmsnorm (`in` is read and written): wire 0
@@ -1283,6 +1362,45 @@ static int ep_order_build(RadBuilder* b, Model& m, const char* split_spec) {
     return RAD_OK;
 }
 
+/* RADIANCE_DS41_ENGRAM_AHEAD=1: ngram_ids also hashes the prompt that follows a prefill chunk into
+ * an `ahead` buffer (the kernel takes it at operand 10 and hashes `A` rows past the chunk's own,
+ * with no state of its own), and the layer's gather walker reads those rows off the step path, so
+ * the pages the next chunk gathers are already resident when it asks for them. A hint and nothing
+ * more: no output depends on it, and with the flag off nothing is declared, issued or walked. Off
+ * by default. */
+static bool engram_ahead_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_AHEAD");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+/* RADIANCE_DS41_ENGRAM_GATHER_AHEAD=1: during chunk k, a helper thread gathers chunk k+1's
+ * Engram rows into a persistent runtime buffer, using the ahead ids ngram_ids already hashes for
+ * it. At chunk k+1 the host gather compares the chunk's ids with the ids the helper used and, on
+ * an exact match, copies those rows instead of gathering them; on any mismatch it gathers normally.
+ * The ids buffer and operand are the same ones engram_ahead_on declares, so the runtime can find
+ * the ahead ids through the gather's ahead_buf param. Bit-exact by construction. Off by default. */
+static bool engram_gather_ahead_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+/* The ahead ids buffer is needed by either the page-walk hint or the gather-ahead copy. */
+static bool engram_ids_ahead_on() { return engram_ahead_on() || engram_gather_ahead_on(); }
+
+/* core/sched/batch.cpp's k_ahead_chunks: how many chunks of the following prompt RadBatch::n_ahead
+ * may name, and so how many rows of ids an ahead buffer must have room for. */
+static constexpr int64_t kAheadChunks = 2;
+
+/* Whether the Engram projection is row-sharded over several ranks (Model::e_cols); a test clears it
+ * for the replicated projection. */
+static bool engram_split = true;
+
 static int buffers(RadBuilder* b, Model& m) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1328,7 +1446,8 @@ static int buffers(RadBuilder* b, Model& m) {
     m.cs_a = decl_b(b, nm.f("rope_window"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     m.cs_b = decl_b(b, nm.f("rope_compressed"), RAD_F32, { g.max_ctx, c.rope }, RAD_BUF_PERSIST);
     if (!c.ple.empty()) {
-        m.ctok = decl_b(b, nm.f("engram_tokens"), RAD_I32, { T });
+        m.ctok = decl_b(b, nm.f("engram_tokens"), RAD_I32,
+                        { engram_ids_ahead_on() ? T * (1 + kAheadChunks) : T });
         /* The gathered rows are host domain, as rad_block_ple.h's: a host gather (the table on the
          * disk or RAM tier) whose operands are all host-arena buffers joins on the last device op
          * that touched the host arena, where a device-domain operand drains the stream
@@ -1337,7 +1456,26 @@ static int buffers(RadBuilder* b, Model& m) {
         m.emb = decl_b(b, nm.f("engram_rows"), RAD_BF16, { T, c.ple_heads * c.ple_dim },
                        RAD_BUF_TRANSIENT, RAD_DOMAIN_HOST);
         m.embd = bf("engram_rows_dev", { T, c.ple_heads * c.ple_dim });
-        m.ekv = bf("engram_kv", { T, (c.hc + 1) * D });
+        /* Each column is the same dot product on the same kernel (the GGML forms sum a column over K
+         * alone, whatever the row count), and the gather moves bytes, so every value is the
+         * replicated projection's. The gather interleaves the same count of whole 16-byte words
+         * from each rank; rounded up, the blocks are in 16s, as a dense IQR GEMM takes rows.
+         * Only a one-token step splits: there the GEMM is bound by the weight's bytes, and reading a
+         * block of its rows saves more than gathering one row costs. A wider step reuses each weight
+         * row across its rows while the gather grows with them (split at every step, an 8K-token
+         * prefill over three ranks ran 2% slower), so it keeps the replicated weight, and each rank
+         * holds its block of rows besides: 1 / world of the weight more. */
+        const int64_t E = (c.hc + 1) * D, R = m.g.world;
+        m.e_cols = m.e_n = 0;
+        if (engram_split && R > 1) {
+            const int64_t cols = E % R == 0 && (E / R * 2) % 16 == 0 ? E / R : ((E + R - 1) / R + 15) / 16 * 16;
+            if (E - (R - 1) * cols > 0) {
+                m.e_cols = cols;
+                m.e_n = std::min(cols, E - m.g.rank * cols);
+            }
+        }
+        m.ekv = bf("engram_kv", { T, m.e_cols ? R * m.e_cols : E });
+        if (m.e_cols) m.ekv_part = bf("engram_kv_part", { 1, m.e_cols });
     }
     /* The routed FFN's wires (rad_block_moe_q.h), bf16 throughout. */
     /* bf16 linears: each ActQ carries only its activation (`x`); the plugin norms the FFN input
@@ -1512,7 +1650,20 @@ static void moe_names(Model& m, int l, MoeQ::Src* s) {
     s->experts_down = nm.f("blk.%d.ffn_down_exps.weight", l);
 }
 
-/* ------------------------------------------------------------------ one layer */
+/* RADIANCE_DS41_ENGRAM_ASYNC=1: the engram gather's host read-ahead leaves the lane (core runtime,
+ * kTapeFlush and TapeHost::async in runtime/ctx.h). The ids op of the last engram layer asks for a
+ * submission boundary, so a play posts the pre-gather stretch there and runs both gathers -- same
+ * join, same read-ahead over the same rows, same kernel into the same buffer -- on a thread under
+ * the dispatches of layers 0 and up instead of stalling an empty lane at seq 55. Off by default;
+ * with it on the tokens, the logprobs and the step's output bytes are unchanged. */
+static bool engram_async_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("RADIANCE_DS41_ENGRAM_ASYNC");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
 static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     auto& g = m.g;
     auto& nm = m.nm;
@@ -1556,6 +1707,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
         L.e_off = decl_w(b, nm.f("blk.%d.engram_off", l), RAD_I64, { H }, RAD_ACCESS_PER_TOKEN,
                          RAD_SHARD_NONE, grp);
         L.e_kv = lw(b, m, nm.f("blk.%d.engram_kv.weight", l), (c.hc + 1) * D, H * c.ple_dim, grp);
+        if (m.e_cols) {
+            /* The same weight again, as this rank's block of rows (Model::e_cols). */
+            const int64_t lo = m.g.rank * m.e_cols;
+            L.e_kv_rows = lw(b, m, nm.f("blk.%d.engram_kv_rows.weight", l), m.e_n, H * c.ple_dim, grp,
+                             RAD_SHARD_ROW, lo, lo + m.e_n, false, RAD_ACCESS_PER_TOKEN,
+                             nm.f("blk.%d.engram_kv.weight", l));
+            if (!L.e_kv_rows) return RAD_E_INVAL;
+        }
         if (m.release) {
             /* The release ships the gate as two factors, k_weight and q_weight, that the model only
              * multiplies (model.py Engram): one gain, as llama.cpp's converter folds it. */
@@ -1582,32 +1741,74 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
          * block, far ahead of this layer's gather. */
         L.ids = decl_b(b, nm.f("blk.%d.engram_ids", l), RAD_I32, { T, H }, RAD_BUF_PERSIST,
                        RAD_DOMAIN_HOST);
-        L.e_ids = op(b, "ngram_ids",
-                     { RAD_RANGE("M", 1, T), RAD_INT("heads", H), RAD_INT("ngram", c.ngram),
-                       RAD_INT("eos", c.pad) },
-                     { L.e_mult, L.e_vsz, L.e_off }, { m.ctok }, { L.ids });
-        if (m.ple_group > 0 && m.ple_tab)
-            L.e_emb = op(b, "embed_lookup_planes",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
-                           RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale, m.ple_tab }, { L.ids }, { m.emb });
-        else if (m.ple_group > 0)
-            L.e_emb = op(b, "embed_lookup_planes",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_INT("group", m.ple_group),
-                           RAD_STR("dtype", "bf16") },
-                         { m.ple_codes, m.ple_scale }, { L.ids }, { m.emb });
-        else
-            L.e_emb = op(b, "embed_lookup",
-                         { RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
-                           RAD_INT("n_vocab", c.ple_rows), RAD_STR("dtype", "bf16") },
-                         { m.ple_table }, { L.ids }, { m.emb });
+        /* One chunk's worth past this one, room for the two the core may name (kAheadChunks). Its
+         * rows are the next chunk's gather, and the walker reads them, so it lives as long as the
+         * ids do and on the host side of the arena. */
+        if (engram_ids_ahead_on())
+            L.ids_ahead = decl_b(b, nm.f("blk.%d.engram_ahead", l), RAD_I32, { kAheadChunks * T, H },
+                                 RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
+        std::vector<RadParam> eid_p{ RAD_RANGE("M", 1, engram_ids_ahead_on() ? T * (1 + kAheadChunks) : T),
+                                     RAD_INT("heads", H),
+                                     RAD_INT("ngram", c.ngram), RAD_INT("eos", c.pad) };
+        /* The last engram layer's ids are the last device op of the step's opening loop, so the cut
+         * they ask for is the one that leaves both layers' ids behind it and the gathers in front
+         * (engram_async_on above). */
+        if (engram_async_on() && c.ple_index(l + 1) < 0)
+            eid_p.push_back(RAD_STR("tape_flush", "1"));
+        /* The ahead buffer this layer hashes into, so the runtime knows how many ids there are to
+         * walk when the gather issues (RowPrefetch::ahead_rows). */
+        if (engram_ids_ahead_on()) eid_p.push_back(RAD_INT("ahead_buf", (int64_t)L.ids_ahead));
+        L.e_ids = op(b, "ngram_ids", eid_p, { L.e_mult, L.e_vsz, L.e_off }, { m.ctok },
+                     engram_ids_ahead_on() ? std::initializer_list<rad_buf>{ L.ids, L.ids_ahead }
+                                           : std::initializer_list<rad_buf>{ L.ids });
+        std::vector<RadParam> emb_base{ RAD_RANGE("M", 1, T * H), RAD_INT("n_embd", c.ple_dim),
+                                        RAD_INT("n_vocab", c.ple_rows) };
+        if (engram_async_on()) emb_base.push_back(RAD_STR("host_async", "1"));
+        /* The ahead ids name the gather's table, so the walker needs this layer's buffer, not just a
+         * row list: it goes in as a param the runtime reads as a buffer handle and walks off the
+         * step path (core/runtime/issue.cpp, RowPrefetch::ahead_buf). A hint: the gather itself never
+         * reads it, so no operand and no schema changes. */
+        if (engram_ids_ahead_on()) emb_base.push_back(RAD_INT("ahead_buf", (int64_t)L.ids_ahead));
+        /* Asynchronous, every Engram layer's gather starts at the one flush and writes while the
+         * blocks before its own run: into m.emb, the second layer's rows would land on the first's
+         * before the first layer's cast had read them, and a liveness-shared buffer could be
+         * another op's scratch at that point. So each layer gets its own, persistent. */
+        if (engram_async_on())
+            L.emb = decl_b(b, nm.f("blk.%d.engram_rows", l), RAD_BF16, { T, H * c.ple_dim },
+                           RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
+        const rad_buf rows = L.emb ? L.emb : m.emb;
+        if (m.ple_group > 0 && m.ple_tab) {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_INT("group", m.ple_group));
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup_planes", p, { m.ple_codes, m.ple_scale, m.ple_tab },
+                         { L.ids },
+                         { rows });
+        } else if (m.ple_group > 0) {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_INT("group", m.ple_group));
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup_planes", p, { m.ple_codes, m.ple_scale },
+                         { L.ids },
+                         { rows });
+        } else {
+            std::vector<RadParam> p = emb_base;
+            p.push_back(RAD_STR("dtype", "bf16"));
+            L.e_emb = op(b, "embed_lookup", p, { m.ple_table }, { L.ids }, { rows });
+        }
         L.e_copy = op(b, "cast",
                       { RAD_RANGE("M", 1, T), RAD_INT("n", H * c.ple_dim), RAD_STR("from", "bf16"),
                         RAD_STR("to", "bf16") },
-                      {}, { m.emb }, { m.embd });
+                      {}, { rows }, { m.embd });
         L.e_gemm = linear(b, m, T, L.e_kv, (c.hc + 1) * D, H * c.ple_dim, m.embd, m.ekv);
+        if (m.e_cols) {
+            L.e_gemm1 = linear(b, m, 1, L.e_kv_rows, m.e_n, H * c.ple_dim, m.embd, m.ekv_part);
+            L.e_gath = op(b, "all_gather",
+                          { RAD_INT("world_size", m.g.world), RAD_RANGE("numel", m.e_cols, m.e_cols),
+                            RAD_STR("dtype", "bf16"), RAD_INT("row", m.e_cols) },
+                          {}, { m.ekv_part }, { m.ekv });
+            if (!L.e_gemm1 || !L.e_gath) return RAD_E_INVAL;
+        }
         L.e_gate_op = op(b, "stream_gate_add",
                          { RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_INT("hc", c.hc),
                            RAD_F64("eps", c.eps), RAD_F64("gate_eps", 1e-6),
@@ -1746,11 +1947,14 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
                 const char* cn = nm.f("blk.%d.attn_compressor_kvg.weight", l);
                 DS_TRY(map_concat(b, cn, { ckpt_name(nm.f("blk.%d.attn_compressor_kv.weight", l)),
                                            ckpt_name(nm.f("blk.%d.attn_compressor_gate.weight", l)) }));
-                L.comp_w = decl_w(b, cn, RAD_F32, { 2 * hd, D }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                /* Held as the container's bf16, not a widened f32 copy: the kernel widens each
+                 * value where it loaded an f32 before and runs the same sums at the same tile, so
+                 * the scores do not change, and the weight is half the bytes to read. */
+                L.comp_w = decl_w(b, cn, RAD_BF16, { 2 * hd, D }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                                   grp);
                 L.c_gemm = op(b, "gemm_nt_f32",
                               { RAD_RANGE("M", 1, T), RAD_INT("N", 2 * hd), RAD_INT("K", D),
-                                RAD_STR("dtype", "bf16") },
+                                RAD_STR("dtype", "bf16"), RAD_STR("w_dtype", "bf16") },
                               { L.comp_w }, { m.xn }, { m.kvs });
                 if (!m.tail.count(r) && !(m.tail[r] = tail_group(b, m, r))) return RAD_E_INVAL;
                 DS_TRY(rad_bind_layer_kv(b, l, m.tail[r]));
@@ -2585,7 +2789,10 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     d.gather = op(b, "gather_rows", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_STR("dtype", "bf16") }, {},
                   { d.fin }, { d.rows });
     const auto ht = m.wty.find(m.head);
-    if (ht != m.wty.end())
+    if (m.head_iq8r) {
+        if (!m.wsc.count(m.head)) return RAD_E_INVAL;
+        DS_TRY(head_iq8r_declare(b, m, Q, d.rows, d.logits, &d.head_qa, &d.head, &d.head_cast));
+    } else if (ht != m.wty.end())
         d.head = op(b, "logits_gemm_ggml",
                     { RAD_RANGE("M", 1, Q), RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", D),
                       RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
@@ -2803,7 +3010,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
     DS_TRY(read_cfg(m.c, meta));
-    if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN3")) m.ar_pcn3 = !std::strcmp(s, "1");
+    m.trim = step_trims;
     if (const char* s = std::getenv("RADIANCE_DS41_AR_PCN4")) m.ar_pcn4 = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_DEDUP_Q")) m.dedup_q = !std::strcmp(s, "1");
     if (const char* s = std::getenv("RADIANCE_DS41_QKV_MULTI")) m.qkv_multi = !std::strcmp(s, "1");
@@ -2884,6 +3091,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.head = lw(b, m, nm.f("output.weight"), g.n_vocab, D, grp_model(), RAD_SHARD_ROW, v0, v1, false,
                 RAD_ACCESS_VOCAB);
     if (!m.token || !m.head) return RAD_E_INVAL;
+    if (head_is_iq8r(b, m)) {
+        /* shared by the trunk's head and the drafter's: one pair at the wide group, sized for either */
+        const int64_t HR = std::max<int64_t>(g.max_logit_rows, m.dsp.on ? m.dsp.Q : 0);
+        m.head_iq8r = true;
+        m.head_q8 = decl_b(b, nm.f("head_q8"), RAD_I8, { HR, D });
+        m.head_s8 = decl_b(b, nm.f("head_s8"), RAD_F32, { HR, D / RAD_I8_GROUP_WIDE });
+        m.head_bf = decl_b(b, nm.f("head_bf16"), RAD_BF16, { HR, g.n_vocab });
+        if (!m.head_q8 || !m.head_s8 || !m.head_bf) return RAD_E_INVAL;
+    }
     m.final_gain = wt(b, nm.f("output_norm.weight"), RAD_F32, { D }, grp_model());
     /* A GGUF's table in llama.cpp's blocks is gathered from them (embed_lookup_ggml). */
     const auto tt = m.wty.find(m.token);
@@ -2988,7 +3204,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                       RAD_SHARD_NONE, grp_model());
             if (!m.ple_codes || !m.ple_scale || (tp && !m.ple_tab)) return RAD_E_INVAL;
         }
-        m.tok_map = op(b, "token_map", { RAD_RANGE("M", 1, T), RAD_INT("n_vocab", c.n_vocab) },
+        m.tok_map = op(b, "token_map",
+                       { RAD_RANGE("M", 1, engram_ids_ahead_on() ? T * (1 + kAheadChunks) : T),
+                         RAD_INT("n_vocab", c.n_vocab) },
                        { m.tmap }, {}, { m.ctok });
     }
     m.layers.resize((size_t)c.n_layer);
@@ -3046,7 +3264,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                   { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n", D), RAD_STR("dtype", "bf16") },
                   {}, { m.final_hidden }, { m.logit_input });
     const auto ht = m.wty.find(m.head);
-    if (ht != m.wty.end())
+    if (m.head_iq8r) {
+        if (!m.wsc.count(m.head)) return RAD_E_INVAL;
+        DS_TRY(head_iq8r_declare(b, m, g.max_logit_rows, m.logit_input, m.logits, &m.head_qa,
+                                 &m.head_op, &m.head_cast));
+    } else if (ht != m.wty.end())
         m.head_op = op(b, "logits_gemm_ggml",
                        { RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
                          RAD_INT("n_embd", D), RAD_STR("type", ht->second), RAD_STR("dtype", "bf16") },
@@ -3450,7 +3672,10 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
     const int64_t N = batch->n_out;
     if (N <= 0) return;
     RAD_ISSUE_N(x, d.gather, N, brows(d.fin, T), praw(batch->out_ids, RAD_I32, N), brows(d.rows, N));
-    RAD_ISSUE_N(x, d.head, N, brows(d.rows, N), RAD_W(m.head), brows(d.logits, N));
+    if (m.head_iq8r)
+        head_iq8r_issue(x, m, d.head_qa, d.head, d.head_cast, N, d.rows, d.logits);
+    else
+        RAD_ISSUE_N(x, d.head, N, brows(d.rows, N), RAD_W(m.head), brows(d.logits, N));
     /* The full-vocabulary walk when declared (dspark-walk) and the pass is whole blocks
      * of at most wseqs sequences; otherwise the top-K walk below. */
     if ((!d.wstep.empty() || d.wmarkov) && N == S * d.block && S <= d.wseqs) {
@@ -3555,9 +3780,17 @@ static void step(RadCtx* x, const RadBatch* batch) {
     if (m.shared_one) RAD_ISSUE_N(x, m.shared_one, T, brows(m.mw.sgate, T));
     RAD_ISSUE_N(x, m.rope_a, T, pos, brows(m.cs_a, g.max_ctx));
     RAD_ISSUE_N(x, m.rope_b_step, T, pos, brows(m.cs_b, g.max_ctx));
+    /* The prompt past this prefill chunk, when the core has staged one (RadBatch::n_ahead, up to
+     * kAheadChunks chunks): ngram_ids hashes it into the ahead buffer and the gather walks its
+     * rows, so the next chunk finds them. Zero on a decode step and on the last chunk. */
+    const int64_t ahead_rows =
+        engram_ids_ahead_on() && batch->n_ahead > 0
+            ? std::min<int64_t>(batch->n_ahead, kAheadChunks * T)
+            : 0;
     if (m.tok_map)
-        RAD_ISSUE_N(x, m.tok_map, T, praw(batch->token_ids, RAD_I32, T), RAD_W(m.tmap),
-                    brows(m.ctok, T));
+        RAD_ISSUE_N(x, m.tok_map, T + ahead_rows,
+                    praw(batch->token_ids, RAD_I32, T + ahead_rows), RAD_W(m.tmap),
+                    brows(m.ctok, T + ahead_rows));
 
     /* The Engram's row ids are a function of the batch's tokens alone (token_map, each Engram
      * layer's token history), never of an activation, so every Engram layer's ngram_ids is issued
@@ -3600,12 +3833,16 @@ static void step(RadCtx* x, const RadBatch* batch) {
                     if (p == 0) rad_ckpt_snap(x, m.tok, l);
                 }
             } else
-                RAD_ISSUE_N(x, L.e_ids, T, brows(m.ctok, T), kv_cache(m.tok, l),
+                /* The prompt past the chunk rides along when the core staged it (ahead_rows above);
+                 * a step cut by a checkpoint hashes none, since the hint is only worth it on a
+                 * plain chunk. */
+                RAD_ISSUE_N(x, L.e_ids, T + ahead_rows, brows(m.ctok, T + ahead_rows),
+                            kv_cache(m.tok, l),
                             praw(batch->cu_seqlens + Dn, RAD_I32, P + 1), RAD_W(L.e_mult),
                             RAD_W(L.e_vsz), RAD_W(L.e_off),
                             praw(tk_idx ? tk_idx + Dn : nullptr, RAD_I32, P),
                             praw(batch->ctx_lens + Dn, RAD_I32, P), RAD_NONE, brows(L.ids, T),
-                            RAD_NONE);
+                            ahead_rows > 0 ? brows(L.ids_ahead, ahead_rows) : RAD_NONE);
         }
     }
 
@@ -3645,15 +3882,26 @@ static void step(RadCtx* x, const RadBatch* batch) {
         }
         if (L.e_ids) {
             const int64_t H = c.ple_heads;
+            const rad_buf rows = L.emb ? L.emb : m.emb;   /* see Layer::emb */
             /* T rows of operands; the gather's band is T * H, one table row per head per token,
              * read through the ids and rows as flat (rad_block_ple.h does the same). */
             if (m.ple_group > 0)
                 RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_codes), RAD_W(m.ple_scale),
-                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(m.emb, T));
+                            m.ple_tab ? RAD_W(m.ple_tab) : RAD_NONE, brows(rows, T));
             else
-                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(m.emb, T));
-            RAD_ISSUE_N(x, L.e_copy, T, brows(m.emb, T), brows(m.embd, T));
-            lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv, brows(m.ekv, T));
+                RAD_ISSUE_N(x, L.e_emb, T * H, brows(L.ids, T), RAD_W(m.ple_table), brows(rows, T));
+            RAD_ISSUE_N(x, L.e_copy, T, brows(rows, T), brows(m.embd, T));
+            if (L.e_gath && T == 1) {
+                lin_issue(x, m, L.e_gemm1, 1, brows(m.embd, 1), L.e_kv_rows,
+                          m.e_n < m.e_cols ? bcol(m.ekv_part, 0, m.e_n, 1) : brows(m.ekv_part, 1));
+                RAD_ISSUE_N(x, L.e_gath, m.e_cols, brows(m.ekv_part, 1), brows(m.ekv, 1));
+            } else {
+                /* A column view only where ekv's rows are padded past (hc + 1) * D (three ranks):
+                 * gemm_nt_q writes its rows at pitch N, so a whole-width y stays a plain row view. */
+                const bool e_pad = m.e_cols && m.g.world * m.e_cols != (c.hc + 1) * D;
+                lin_issue(x, m, L.e_gemm, T, brows(m.embd, T), L.e_kv,
+                          e_pad ? bcol(m.ekv, 0, (c.hc + 1) * D, T) : brows(m.ekv, T));
+            }
             /* Image-span rows shut the Engram gate (model.py: engram_mask = ~image_mask). */
             if (batch->vl_mask)
                 RAD_ISSUE_N(x, L.e_gate_op, T, brows(m.h0, T), bcol(m.ekv, 0, c.hc * D, T),
@@ -3814,10 +4062,7 @@ static void step(RadCtx* x, const RadBatch* batch) {
                 if (L.src) RAD_ISSUE_N(x, L.c_tab, rows, bpos, brows(m.cs_b, g.max_ctx));
             };
             const auto k_gemm = [&] {
-                /* At m.work: the GEMM's split rule follows its rows. Rows past the work-item bound hold no
-                 * work item, and nothing bounded reads their keys. */
-                const int64_t kr = ctail ? m.work : rows;
-                if (L.src) lin_issue(x, m, L.k_gemm, kr, brows(m.lat, kr), L.ik_w, brows(m.ik, kr));
+                if (L.src) lin_issue(x, m, L.k_gemm, rows, brows(m.lat, rows), L.ik_w, brows(m.ik, rows));
             };
             /* The index key's norm, rope and round trip (k_f where declared); the latent's rope and
              * round trip (l_f where declared); the index query's (i_f where declared). Each part
@@ -4111,8 +4356,12 @@ static void step(RadCtx* x, const RadBatch* batch) {
     if (batch->n_out > 0) {
         RAD_ISSUE_N(x, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out), brows(m.logit_input, batch->n_out));
-        RAD_ISSUE_N(x, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
-                    brows(m.logits, batch->n_out));
+        if (m.head_iq8r)
+            head_iq8r_issue(x, m, m.head_qa, m.head_op, m.head_cast, batch->n_out, m.logit_input,
+                            m.logits);
+        else
+            RAD_ISSUE_N(x, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out),
+                        RAD_W(m.head), brows(m.logits, batch->n_out));
     }
 }
 
@@ -4133,10 +4382,6 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     /* declare() honours shape_probe (probe_model): the core sizes the activation arena again at
      * smaller steps and lends the rest to the expert slab while steps are that small. */
     out->shape_probe_ok = 1;
-    /* Chained launches stay opt-in (RADIANCE_DS41_CHAIN=1). libr4d's DS41 chained rows include
-     * moe_scatter_i32, moe_scatter_inv_i32 and token_map_i32, which other plugins that chain
-     * always issue too, and the row flag is process-wide from plugin load; flipping the default
-     * here would change those plugins' launches in a shared process. */
     /* A chat history snapshot lands inside the prompt's last cold prefill chunk rather than at a
      * chunk's end (Scheduler::history_checkpoint), so the engine needs the linear state at a row
      * inside a step: this plugin writes its two stateful groups -- the Engram token history
@@ -4144,8 +4389,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * in two pieces with rad_ckpt_snap between them when RadBatch::ckpt_cut is set, and leaves
      * them unsplit otherwise. */
     out->ckpt_snap_ok = 1;
-    if (const char* s = std::getenv("RADIANCE_DS41_CHAIN"))
-        if (!std::strcmp(s, "1")) out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* Chained launches: the decode step's kernels have chained forms. libr4d chains the rows only
+     * this plugin issues, and the ones it shares with other plugins at RADIANCE_DS41_CHAIN=1
+     * (rad_kernel_chain). */
+    out->chain_pays = RAD_CHAIN_ALWAYS;
     return RAD_OK;
 }
 

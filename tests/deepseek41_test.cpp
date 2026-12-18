@@ -30,8 +30,10 @@ struct Ds41Meta {
     RadModelMeta meta{};
     /* `vision_cfg`: the config's vision_config stated, as in a container converted without the
      * tower's weights. `dspark`: one DSpark stage (blk.3) proposing blocks of 3, fed from layers
-     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4). */
-    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3) {
+     * 1 and 2. `n_layer`: layers at ratios 0, r, r, ... (the decode-switch tests take 4).
+     * `engram`: an Engram block at layer 1 (2-grams and 3-grams, two heads each, 32 wide). */
+    explicit Ds41Meta(int r, bool vision_cfg = false, bool dspark = false, int n_layer = 3,
+                      bool engram = false, int block = 3) {
         std::string ratios = "0";
         for (int l = 1; l < n_layer; ++l) ratios += "," + std::to_string(r);
         const std::string layers = std::to_string(n_layer);
@@ -62,14 +64,26 @@ struct Ds41Meta {
         for (const auto& e : kv) { k.push_back(e.first); v.push_back(e.second); }
         if (vision_cfg) { k.push_back("vision_config.hidden_size"); v.push_back("1152"); }
         if (dspark) {
+            const std::string blk = std::to_string(block);
             const std::pair<const char*, const char*> dk[] = {
                 { "deepseek41.nextn_predict_layers", "1" },
-                { "deepseek41.dspark.block_size", "3" },
+                { "deepseek41.dspark.block_size", blk.c_str() },
                 { "deepseek41.dspark.noise_token_id", "5" },
                 { "deepseek41.dspark.target_layers", "1,2" },
                 { "deepseek41.dspark.markov_rank", "32" },
             };
             for (const auto& e : dk) { k.push_back(e.first); v.push_back(e.second); }
+        }
+        if (engram) {
+            const std::pair<const char*, const char*> ek[] = {
+                { "deepseek41.ple.layers", "1" },
+                { "deepseek41.ple.ngram_size", "3" },
+                { "deepseek41.ple.heads_per_ngram", "2" },
+                { "deepseek41.embedding_length_per_layer_input", "32" },
+                { "deepseek41.engram.pad_token_id", "0" },
+                { "deepseek41.ple.head_vocab_sizes", "16,16,16,16" },
+            };
+            for (const auto& e : ek) { k.push_back(e.first); v.push_back(e.second); }
         }
         for (size_t i = 0; i < k.size(); ++i) { kp.push_back(k[i].c_str()); vp.push_back(v[i].c_str()); }
         meta.arch_id = "deepseek41";
@@ -464,8 +478,8 @@ struct StepRun {
     int rc = RAD_OK;
     std::unique_ptr<Kit> dec, pre;
     std::vector<std::unique_ptr<RadCtx>> steps;
-    StepRun(int rank, int world, int64_t max_tok = 64, bool quant_q = false) {
-        Ds41Meta dm(2, false, false, 4);
+    StepRun(int rank, int world, int64_t max_tok = 64, bool quant_q = false, bool engram = false) {
+        Ds41Meta dm(2, false, false, 4, engram);
         MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
         if (world == 4) { mk.set("deepseek41.expert_count", "16"); mk.m.n_expert = 16; }
         b.kv_block = 2;
@@ -505,30 +519,26 @@ size_t new_lint(const std::set<std::string>& got, const std::set<std::string>& s
 
 }  // namespace
 
-/* RADIANCE_DS41_AR_PCN3, the fused all-reduce + post + collapse at three ranks. Unset or not 1
- * leaves the AR_PCN3 form off (the other speed settings keep their defaults in both runs), and at
- * 1 every world but three still does. At
- * 1 on three ranks the fused op is declared on the layers a four-rank declare has it on, on every
+/* The fused all-reduce + post + collapse at three ranks, against the separate all-reduce (ar_pcn3
+ * cleared): every world but three declares and issues the same program either way, and four ranks
+ * fuse either way. On three ranks the fused op is declared on the layers a four-rank declare has it on, on every
  * rank (a collective: the attention-zero rank launches it too); the layer before each hands it its
  * MoE all-reduce on every step inside the fused row cap, so such a step issues one launch a fused
  * layer fewer (two on the attention-zero rank, whose post and collapse it also is), and a wider
  * prefill issues the stock ops. Every layer's attention all-reduce goes the same way into the
  * ffn side's post + collapse + norm, on every rank: one more launch a layer fewer. */
-TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
-    struct Pcn3Env {
-        explicit Pcn3Env(const char* v) {
-            if (v) setenv("RADIANCE_DS41_AR_PCN3", v, 1);
-            else unsetenv("RADIANCE_DS41_AR_PCN3");
-        }
-        ~Pcn3Env() { unsetenv("RADIANCE_DS41_AR_PCN3"); }
+TEST(ds41_ar_pcn3_fuses_at_three_ranks_where_tp4_does) {
+    struct Pcn3 {
+        explicit Pcn3(bool on) { deepseek41::ar_pcn3 = on; }
+        ~Pcn3() { deepseek41::ar_pcn3 = true; }
     };
     const std::string fused = "ar_mhc_post_collapse_rmsnorm", plain = "mhc_post_collapse_rmsnorm";
 
-    /* four ranks: where the fused op is declared, and that the variable changes nothing there */
+    /* four ranks: where the fused op is declared, and that the three-rank choice changes nothing there */
     bool tp4[4] = {};
     uint64_t hash4[2] = {};
     for (int on = 0; on < 2; ++on) {
-        Pcn3Env env(on ? "1" : nullptr);
+        Pcn3 p(on != 0);
         Ds41Meta dm(2, false, false, 4);
         MetaKV mk(dm.meta);   /* an even count of whole experts a rank */
         mk.set("deepseek41.expert_count", "16");
@@ -561,7 +571,7 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             std::vector<std::string> stock_dec, stock_wide;
             int stock_ar = 0;
             {
-                Pcn3Env env(nullptr);
+                Pcn3 p(false);
                 StepRun s(rank, world, 256);
                 REQUIRE_EQ(s.rc, RAD_OK);
                 stock = s.hash();
@@ -573,14 +583,7 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
                 CHECK(steps_ok(ws));
                 stock_wide = issued_ops(s.b, *ws[0]);
             }
-            {
-                Pcn3Env env("0");
-                StepRun s(rank, world, 256);
-                REQUIRE_EQ(s.rc, RAD_OK);
-                CHECK_EQ(s.hash(), stock);
-            }
-            Pcn3Env env("1");
-            StepRun s(rank, world, 256);
+            StepRun s(rank, world, 256);   /* as declared outside tests: fused at three ranks */
             REQUIRE_EQ(s.rc, RAD_OK);
             CHECK(steps_ok(s.steps));
             if (world != 3) { CHECK_EQ(s.hash(), stock); continue; }
@@ -621,6 +624,98 @@ TEST(ds41_ar_pcn3_is_opt_in_and_fuses_where_tp4_does) {
             CHECK(steps_ok(ws));
             CHECK(issued_ops(s.b, *ws[0]) == stock_wide);
         }
+    }
+}
+
+/* Over several ranks a one-token step row-shards each Engram projection (Model::e_cols): a rank
+ * keeps the replicated weight and also declares its block of the (hc + 1) * D = 1280 output rows,
+ * the blocks tile the width in rank order, and at one token the rank's GEMM writes its block before
+ * one all_gather lays the blocks out as engram_kv's row: one op more than the replicated
+ * projection (deepseek41::engram_split cleared). Wider steps, decode and prefill, issue the
+ * replicated projection's ops, and no new kind of lint finding appears. Three ranks do not split
+ * 1280 into whole 16-byte words: blocks of 432 (16s), the last rank's GEMM 416 columns of its
+ * block, 16 columns nothing reads at the end of the row. One rank declares and issues the
+ * replicated program. */
+TEST(ds41_engram_projection_is_row_sharded_at_one_token_steps) {
+    struct Split {
+        explicit Split(bool on) { deepseek41::engram_split = on; }
+        ~Split() { deepseek41::engram_split = true; }
+    };
+    /* StepRun's steps (two decode rows, an 8-row prefill), then a one-token step. */
+    struct Run {
+        StepRun s;
+        std::unique_ptr<Kit> one;
+        uint64_t hash = 0;
+        Run(int rank, int world) : s(rank, world, 64, false, true) {
+            if (s.rc != RAD_OK) return;
+            hash = s.hash();
+            one = kit(s.b, { 1 }, {});
+            for (auto& c : run_passes(s.b, deepseek41::step, { one.get() }, rank, world))
+                s.steps.push_back(std::move(c));
+        }
+    };
+    const int64_t E = 1280;
+    for (int world : { 1, 2, 3 }) {
+        int64_t next = 0;
+        for (int rank = 0; rank < world; ++rank) {
+            uint64_t stock = 0;
+            int stock_gath = 0;
+            std::set<std::string> stock_lint;
+            std::vector<std::vector<std::string>> stock_ops;
+            {
+                Split off(false);
+                Run r(rank, world);
+                REQUIRE_EQ(r.s.rc, RAD_OK);
+                CHECK(steps_ok(r.s.steps));
+                CHECK_EQ(deepseek41::models[rank]->e_cols, (int64_t)0);
+                stock = r.hash;
+                stock_gath = count_op(r.s.b, "all_gather");
+                stock_lint = r.s.lint();
+                for (const auto& c : r.s.steps) stock_ops.push_back(issued_ops(r.s.b, *c));
+            }
+            Run r(rank, world);
+            REQUIRE_EQ(r.s.rc, RAD_OK);
+            CHECK(steps_ok(r.s.steps));
+            const auto& m = *deepseek41::models[rank];
+            const RecWeight* full = find_w(r.s.b, "blk.1.engram_kv.weight");
+            REQUIRE(full != nullptr);
+            CHECK_EQ(full->d.shape[0], E);
+            CHECK_EQ(full->d.shard, (int)RAD_SHARD_NONE);
+            const RecWeight* w = find_w(r.s.b, "blk.1.engram_kv_rows.weight");
+            if (world == 1) {
+                CHECK_EQ(m.e_cols, (int64_t)0);
+                CHECK(w == nullptr);
+                CHECK_EQ(r.hash, stock);
+                continue;
+            }
+            const int64_t cols = world == 3 ? 432 : E / world;
+            CHECK_EQ(m.e_cols, cols);
+            CHECK_EQ(m.e_n, std::min(cols, E - rank * cols));
+            REQUIRE(w != nullptr);
+            CHECK(w->d.source && std::string(w->d.source) == "blk.1.engram_kv.weight");
+            CHECK(find_map(r.s.b, "blk.1.engram_kv_rows.weight") == nullptr);
+            CHECK_EQ(w->d.shard, (int)RAD_SHARD_ROW);
+            CHECK_EQ(w->d.shape[0], m.e_n);
+            if (w->span_set) {
+                CHECK_EQ(w->span_lo, rank * cols);
+                CHECK_EQ(w->span_hi, rank * cols + m.e_n);
+            }
+            CHECK_EQ(rank * cols, next);
+            next += m.e_n;
+            const RecBuf* kv = find_b(r.s.b, "engram_kv");
+            REQUIRE(kv != nullptr);
+            CHECK_EQ(kv->d.shape[1], world * cols);
+            CHECK_EQ(count_op(r.s.b, "all_gather"), stock_gath + 1);
+            REQUIRE_EQ(r.s.steps.size(), stock_ops.size());
+            for (size_t i = 0; i < r.s.steps.size(); ++i) {
+                const auto got = issued_ops(r.s.b, *r.s.steps[i]);
+                const int more = i + 1 == r.s.steps.size() ? 1 : 0;
+                CHECK_EQ(count_issued(got, "all_gather"), count_issued(stock_ops[i], "all_gather") + more);
+                CHECK_EQ(got.size(), stock_ops[i].size() + (size_t)more);
+            }
+            CHECK_EQ(new_lint(r.s.lint(), stock_lint), (size_t)0);
+        }
+        if (world > 1) CHECK_EQ(next, E);
     }
 }
 
@@ -892,17 +987,18 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(note_has(r, "DS41 speed settings: chain on"));
         }
     }
-    /* CHAIN stays opt-in: unset and 0 ask for no chaining, 1 asks for chaining always. */
+    /* Since 2.10.0 the probe asks for chaining always (upstream's form). RADIANCE_DS41_CHAIN=1 now
+     * only opts in the rows deepseek41 shares with other plugins (r4d_rows.cpp kChainedDs41Shared). */
     {
         SpeedEnv env;
         Ds41Meta dm(2);
         RadArchProbe pb{};
         REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
-        CHECK_EQ(pb.chain_pays, RAD_CHAIN_NONE);
+        CHECK_EQ(pb.chain_pays, RAD_CHAIN_ALWAYS);
         env.set("RADIANCE_DS41_CHAIN", "0");
         pb = RadArchProbe{};
         REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
-        CHECK_EQ(pb.chain_pays, RAD_CHAIN_NONE);
+        CHECK_EQ(pb.chain_pays, RAD_CHAIN_ALWAYS);
         env.set("RADIANCE_DS41_CHAIN", "1");
         pb = RadArchProbe{};
         REQUIRE_EQ(deepseek41::probe(&dm.meta, &pb), RAD_OK);
@@ -1238,6 +1334,64 @@ TEST(ds41_multirate_iqr_v4_tp4_and_mxfp4_dspark_declare_and_step_cleanly) {
     }
 }
 
+/* The HF vision checkpoint stores vision.patch_embed.proj.weight at 3*14*14 = 588 columns, while
+ * gemm_nt_bias requires 8-aligned K = 592. v.patch.weight must declare a RAD_MAP_PAD name map along
+ * dim 1 to patch_dim so rad-convert zero-pads the 4 tail columns automatically. */
+TEST(ds41_vision_patch_weight_declares_column_pad_to_multiple_of_eight) {
+    Ds41Meta dm(2);
+    const std::pair<const char*, const char*> vkv[] = {
+        { "vision_config.hidden_size", "1024" },
+        { "vision_config.num_attention_heads", "16" },
+        { "vision_config.intermediate_size", "2816" },
+        { "vision_config.num_hidden_layers", "2" },
+        { "vision_config.patch_size", "14" },
+        { "vision_config.downsample_ratio", "3" },
+        { "vision_config.rope_theta", "10000" },
+    };
+    for (const auto& e : vkv) { dm.k.push_back(e.first); dm.v.push_back(e.second); }
+    dm.kp.clear();
+    dm.vp.clear();
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        dm.kp.push_back(dm.k[i].c_str());
+        dm.vp.push_back(dm.v[i].c_str());
+    }
+    dm.meta.n_kv = (int)dm.kp.size();
+    dm.meta.kv_key = dm.kp.data();
+    dm.meta.kv_val = dm.vp.data();
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_enc_patches = 81;
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, &dm.meta, &build); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+
+    const RecMap* patch_map = nullptr;
+    for (const auto& mp : b.maps) {
+        if (mp.declared == "v.patch.weight") patch_map = &mp;
+    }
+    REQUIRE(patch_map != nullptr);
+    CHECK_EQ(patch_map->mode, (int)RAD_MAP_PAD);
+    /* pearce: the .rad's already-padded name first, the HF name second (map_pad_alt). */
+    REQUIRE_EQ(patch_map->src.size(), (size_t)2);
+    CHECK_EQ(patch_map->src[0], std::string("engram.vision_patch_embed_padded"));
+    CHECK_EQ(patch_map->src[1], std::string("vision.patch_embed.proj.weight"));
+    CHECK_EQ(patch_map->concat_dim, 1);
+    CHECK_EQ(patch_map->src_rows[0], (int64_t)592);
+
+    const RecWeight* patch_w = nullptr;
+    for (const auto& w : b.weights) {
+        if (w.name == "v.patch.weight") patch_w = &w;
+    }
+    REQUIRE(patch_w != nullptr);
+    CHECK_EQ(patch_w->d.rank, (uint32_t)2);
+    CHECK_EQ(patch_w->d.shape[0], (int64_t)1024);
+    CHECK_EQ(patch_w->d.shape[1], (int64_t)592);
+}
+
 /* ==================================================================== the CED prefill skip */
 
 /* A prompt chunk shaped as ced_skip_after_layer reads one: one sequence, no logits, no checkpoint. */
@@ -1335,4 +1489,274 @@ TEST(ds41_ced_skip_is_on_by_default_and_gated_by_lookahead_and_checkpoints) {
     CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &window_wide), 1);
     unsetenv("RADIANCE_DS41_CED_REPLAY");
     CHECK_EQ(deepseek41::ced_skip_after_layer(m->c, &window_wide), -1);
+}
+
+/* ==================================================================== the head's stored encoding */
+namespace {
+
+RadEncoding ds41_head_iq8r() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_U8, 1, 256);
+    rad_enc_add_plane(&e, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* One launch of an IQ8R head's op as the step issued it: `n` rows, and the offset and row count of the
+ * operands that carry the rows (the activation in, the bf16 out, or the f32 logits out). */
+struct HeadLaunch {
+    std::string op;
+    int64_t n = 0;
+    long long off_in = 0, off_out = 0;
+    int64_t rows_in = 0, rows_out = 0;
+};
+
+struct HeadDecl {
+    int rc = RAD_OK;
+    RadBuilder b;
+    uint64_t graph = 0;
+    int logits_gemm = 0, head_q = 0, head_quant = 0, head_cast = 0, issued_head_q = 0;
+    int issued_quant = 0, issued_cast = 0, issued_logits_gemm = 0;
+    bool head_bufs = false;
+    long long max_head_m = 0;               /* the widest M any IQ8R head op declares */
+    int head_ops = 0, head_ops_over_cap = 0;   /* IQ8R head ops declared, and those declaring M past 64 */
+    std::vector<HeadLaunch> trunk, drafter;   /* the head launches of the trunk step / the drafter's query pass */
+};
+
+long long pint(const RecOp& o, const char* key) {
+    for (const RecParam& p : o.p)
+        if (p.key == key) return p.ival;
+    return -1;
+}
+long long pmax(const RecOp& o, const char* key) {
+    for (const RecParam& p : o.p)
+        if (p.key == key) return p.kind == RAD_P_RANGE ? p.ihi : p.ival;
+    return -1;
+}
+
+bool is_head_op(const RecOp& o) {
+    return (o.op == "gemm_nt_q" && pint(o, "group") == 256 && pint(o, "N") == 1200) ||
+           (o.op == "had_quant_act_i8g" && pint(o, "group") == 256) ||
+           (o.op == "cast" && pint(o, "n") == 1200);
+}
+
+/* The head launches in a step's issue list: the in/out operands are the activation in and the output
+ * written, by op (quantiser: opd 0 -> opd 1; gemm: opd 0 -> opd 4; cast: opd 0 -> opd 1). */
+std::vector<HeadLaunch> head_launches(const RadBuilder& b, const RadCtx& step) {
+    std::vector<HeadLaunch> out;
+    for (const auto& is : step.issues) {
+        const RecOp* ro = b.op_of(is.op);
+        if (!ro || !is_head_op(*ro)) continue;
+        HeadLaunch h;
+        h.op = ro->op;
+        h.n = is.n;
+        const size_t o = ro->op == "gemm_nt_q" ? 4 : 1;
+        if (is.opd.size() <= o) continue;
+        h.off_in = is.opd[0].offset;
+        h.rows_in = is.opd[0].rows;
+        h.off_out = is.opd[o].offset;
+        h.rows_out = is.opd[o].rows;
+        out.push_back(h);
+    }
+    return out;
+}
+
+/* A declare with the drafter on (so the trunk's and the drafter's heads both declare) and `head`
+ * as output.weight's stored encoding (none: the bf16 table), then one decode step of `seqs`
+ * sequences each of one row (`dq_len` 1) or a verify of block + 1. `block` is the drafter's block and
+ * max_spec (published16: 5, 16 seqs, so 96 trunk and 80 drafter logit rows). `drafter_pass` also runs
+ * the drafter's context and query passes (every sequence one block, all `block` rows sampled). */
+std::unique_ptr<HeadDecl> declare_head(const RadEncoding* head, int seqs = 2, int block = 3,
+                                       int max_tok = 64, int dq_len = 1, bool drafter_pass = false) {
+    auto r = std::make_unique<HeadDecl>();
+    Ds41Meta dm(2, false, true, 3, false, block);
+    MetaKV mk(dm.meta);
+    RadBuilder& b = r->b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    if (head) b.encs.push_back({ "output.weight", *head });
+    RadBuildCtx c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = max_tok;
+    c.max_seqs = seqs;
+    c.max_spec = block;
+    c.draft_coupling = 1;
+    const std::string err = stderr_of([&] { r->rc = deepseek41::declare(&b, mk.meta(), &c); });
+    if (r->rc != RAD_OK) { std::fprintf(stderr, "%s", err.c_str()); return r; }
+    r->graph = graph_hash(b);
+    r->head_bufs = find_b(b, "head_q8") || find_b(b, "head_s8") || find_b(b, "head_bf16");
+    for (const RecOp& o : b.ops) {
+        if (o.op == "logits_gemm" || o.op == "logits_gemm_ggml") ++r->logits_gemm;
+        if (o.op == "gemm_nt_q" && pint(o, "group") == 256 && pint(o, "N") == 1200) ++r->head_q;
+        if (o.op == "had_quant_act_i8g" && pint(o, "group") == 256) ++r->head_quant;
+        if (o.op == "cast" && pint(o, "n") == 1200) ++r->head_cast;
+        if (is_head_op(o)) {
+            r->max_head_m = std::max(r->max_head_m, pmax(o, "M"));
+            ++r->head_ops;
+            if (pmax(o, "M") > 64) ++r->head_ops_over_cap;
+        }
+    }
+    auto dec = kit(b, std::vector<int>((size_t)seqs, dq_len), {});
+    std::vector<std::unique_ptr<Kit>> extra;
+    std::vector<const Kit*> passes = { dec.get() };
+    if (drafter_pass) {
+        extra.push_back(context_pass(b, *dec));
+        extra.push_back(query_pass(b, seqs, block, block));
+        for (auto& k : extra) passes.push_back(k.get());
+    }
+    const auto steps = run_passes(b, deepseek41::step, passes, 0, 1);
+    for (const auto& is : steps[0]->issues) {
+        const RecOp* ro = b.op_of(is.op);
+        if (!ro) continue;
+        if (ro->op == "gemm_nt_q" && pint(*ro, "group") == 256 && pint(*ro, "N") == 1200)
+            ++r->issued_head_q;
+        if (ro->op == "had_quant_act_i8g" && pint(*ro, "group") == 256) ++r->issued_quant;
+        if (ro->op == "cast" && pint(*ro, "n") == 1200) ++r->issued_cast;
+        if (ro->op == "logits_gemm" || ro->op == "logits_gemm_ggml") ++r->issued_logits_gemm;
+    }
+    r->trunk = head_launches(b, *steps[0]);
+    if (drafter_pass) r->drafter = head_launches(b, *steps.back());
+    return r;
+}
+
+}  // namespace
+
+/* A head stored any way but IQ8R declares the ops it always did (logits_gemm in the trunk and the
+ * drafter, nothing of the IQ8R head's buffers); an IQ8R head replaces both with the wide int8 pair,
+ * gemm_nt_q at i8a8h and a cast to the f32 logits, as ernie55's head is read. */
+TEST(ds41_iq8r_head_declares_the_i8a8h_gemm_and_other_heads_declare_as_before) {
+    const auto plain = declare_head(nullptr);
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    const auto i8 = declare_head(&i8h);
+    const RadEncoding iq8r = ds41_head_iq8r();
+    const auto q = declare_head(&iq8r);
+    REQUIRE_EQ(plain->rc, RAD_OK);
+    REQUIRE_EQ(i8->rc, RAD_OK);
+    REQUIRE_EQ(q->rc, RAD_OK);
+
+    /* bf16 and plain-int8-rotated heads: the same op names in the same order, no iq8r buffer. */
+    CHECK(op_names(plain->b) == op_names(i8->b));
+    CHECK_EQ(plain->logits_gemm, 2);
+    CHECK_EQ(i8->logits_gemm, 2);
+    for (const HeadDecl* h : { plain.get(), i8.get() }) {
+        CHECK(!h->head_bufs);
+        CHECK_EQ(h->head_q, 0);
+        CHECK_EQ(h->head_quant, 0);
+        CHECK_EQ(h->head_cast, 0);
+        CHECK_EQ(h->issued_head_q, 0);
+        CHECK_EQ(h->issued_quant, 0);
+        CHECK_EQ(h->issued_cast, 0);
+        CHECK_EQ(h->issued_logits_gemm, 1);   /* a decode step issues the trunk's head */
+    }
+    /* Golden hashes taken at 59ebc4ae, before the IQ8R head path existed: a bf16 or int8 head's
+     * graph is byte-for-byte what it was. */
+    CHECK_EQ(plain->graph, (uint64_t)0x11fca09e6ec55530ULL);
+    CHECK_EQ(i8->graph, (uint64_t)0xbe423914e38399caULL);
+    std::fprintf(stderr, "ds41 head graph hash: bf16 %016llx i8 %016llx iq8r %016llx\n",
+                 (unsigned long long)plain->graph, (unsigned long long)i8->graph,
+                 (unsigned long long)q->graph);
+
+    /* IQ8R: the trunk's and the drafter's heads are both the quantiser, i8a8h GEMM and cast. */
+    CHECK(q->head_bufs);
+    CHECK_EQ(q->logits_gemm, 0);
+    CHECK_EQ(q->head_q, 2);
+    CHECK_EQ(q->head_quant, 2);
+    CHECK_EQ(q->head_cast, 2);
+    /* a decode step issues the trunk's head whole: quantiser, i8a8h gemm, cast, and no logits_gemm */
+    CHECK_EQ(q->issued_head_q, 1);
+    CHECK_EQ(q->issued_quant, 1);
+    CHECK_EQ(q->issued_cast, 1);
+    CHECK_EQ(q->issued_logits_gemm, 0);
+    for (const RecOp& o : q->b.ops)
+        if (o.op == "gemm_nt_q" && pint(o, "group") == 256 && pint(o, "N") == 1200) {
+            CHECK_EQ(pstr(&o, "dtype"), std::string("i8a8h"));
+            CHECK_EQ(pint(o, "K"), 256);
+            CHECK_EQ((int)o.w.size(), 2);
+        }
+}
+
+/* An IQ8R head's rows past 64 have no device kernel (libr4d serves group 256 at M <= 64, or any M at
+ * N % 128 only, and the shard's N is 32,320 at TP4), so the head's quantiser, GEMM and cast are
+ * declared at M <= 64 and a step of more rows issues them in slices of at most 64. published16 (16 seqs,
+ * block 5) is 96 trunk logit rows and 80 drafter rows; a step of 64 or fewer issues each op once, on
+ * rows [0, n), as before. What this test shows is the declared M and the operands each launch was
+ * issued with; that each slice's kernel writes the rows where these operands say is a device fact no
+ * host test reaches (the card plan's u1-smoke checks coherent output at published16). */
+TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
+    const RadEncoding iq8r = ds41_head_iq8r();
+    constexpr long long D = 256, V = 1200, S = D / 256;   /* n_embd, this rank's vocab, scale groups a row */
+
+    /* published16: 16 seqs x (5 + 1) = 96 trunk rows, 16 x 5 = 80 drafter rows. */
+    const auto big = declare_head(&iq8r, 16, 5, 256, 6, true);
+    REQUIRE_EQ(big->rc, RAD_OK);
+    CHECK_EQ(big->head_quant, 2);
+    CHECK_EQ(big->head_q, 2);
+    CHECK_EQ(big->head_cast, 2);
+    /* unsliced, the trunk's three ops declare M 1..96 and the drafter's three M 1..80, a band libr4d
+     * has no row for; sliced, all six declare M 1..64 */
+    CHECK_EQ(big->head_ops, 6);
+    CHECK_EQ(big->head_ops_over_cap, 0);
+    CHECK_EQ(big->max_head_m, 64LL);
+    /* a trunk step of 96 rows: two launches of each op, 64 rows then 32, at the matching offsets */
+    REQUIRE_EQ((int)big->trunk.size(), 6);
+    for (int slice = 0; slice < 2; ++slice) {
+        const long long first = slice * 64, n = slice == 0 ? 64 : 32;
+        const HeadLaunch& qa = big->trunk[(size_t)slice * 3];
+        const HeadLaunch& gm = big->trunk[(size_t)slice * 3 + 1];
+        const HeadLaunch& ct = big->trunk[(size_t)slice * 3 + 2];
+        CHECK_EQ(qa.op, std::string("had_quant_act_i8g"));
+        CHECK_EQ(gm.op, std::string("gemm_nt_q"));
+        CHECK_EQ(ct.op, std::string("cast"));
+        CHECK_EQ(qa.n, n);
+        CHECK_EQ(gm.n, n);
+        CHECK_EQ(ct.n, n);
+        CHECK_EQ(qa.off_in, first * D);       /* logit_input rows [first, first + n) */
+        CHECK_EQ(qa.rows_in, n);
+        CHECK_EQ(qa.off_out, first * D);      /* head_q8 */
+        CHECK_EQ(gm.off_in, first * D);       /* head_q8 */
+        CHECK_EQ(gm.off_out, first * V);      /* head_bf16 */
+        CHECK_EQ(gm.rows_out, n);
+        CHECK_EQ(ct.off_in, first * V);       /* head_bf16 */
+        CHECK_EQ(ct.off_out, first * V);      /* logits */
+        CHECK_EQ(ct.rows_out, n);
+    }
+    /* the drafter's query pass: 80 rows, 64 then 16 */
+    REQUIRE_EQ((int)big->drafter.size(), 6);
+    for (int slice = 0; slice < 2; ++slice) {
+        const long long first = slice * 64, n = slice == 0 ? 64 : 16;
+        for (int k = 0; k < 3; ++k) CHECK_EQ(big->drafter[(size_t)slice * 3 + (size_t)k].n, n);
+        CHECK_EQ(big->drafter[(size_t)slice * 3 + 1].off_out, first * V);
+        CHECK_EQ(big->drafter[(size_t)slice * 3 + 2].off_out, first * V);
+    }
+
+    /* 48 rows (8 seqs x 6; drafter 8 x 5 = 40), and exactly 64 (16 seqs x 4; drafter 48): no extra
+     * launch, one of each on the whole buffers (offset 0, the rows the step has) as before. */
+    for (int seqs : { 8, 16 }) {
+        const int block = seqs == 8 ? 5 : 3;
+        const auto h = declare_head(&iq8r, seqs, block, 256, block + 1, true);
+        REQUIRE_EQ(h->rc, RAD_OK);
+        const long long rows = (long long)seqs * (block + 1), drows = (long long)seqs * block;
+        CHECK_EQ(h->head_ops, 6);
+        CHECK_EQ(h->head_ops_over_cap, 0);
+        CHECK_EQ(h->max_head_m, (long long)std::min<long long>(rows, 64));
+        CHECK_EQ(h->issued_quant, 1);
+        CHECK_EQ(h->issued_head_q, 1);
+        CHECK_EQ(h->issued_cast, 1);
+        REQUIRE_EQ((int)h->trunk.size(), 3);
+        REQUIRE_EQ((int)h->drafter.size(), 3);
+        for (int k = 0; k < 3; ++k) {
+            CHECK_EQ(h->trunk[(size_t)k].n, rows);
+            CHECK_EQ(h->trunk[(size_t)k].off_in, 0LL);
+            CHECK_EQ(h->trunk[(size_t)k].off_out, 0LL);
+            CHECK_EQ(h->drafter[(size_t)k].n, drows);
+            CHECK_EQ(h->drafter[(size_t)k].off_in, 0LL);
+            CHECK_EQ(h->drafter[(size_t)k].off_out, 0LL);
+        }
+        CHECK_EQ(h->trunk[0].rows_in, rows);
+        CHECK_EQ(h->trunk[2].rows_out, rows);
+    }
+    (void)S;
 }

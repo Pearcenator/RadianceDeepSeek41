@@ -183,6 +183,7 @@ struct StageU4 {
     __host__ __device__ StageU4() = default;
     __host__ __device__ constexpr StageU4(uint32_t a, uint32_t b, uint32_t c, uint32_t d)
         : x(a), y(b), z(c), w(d) {}
+    __host__ __device__ __forceinline__ explicit StageU4(const uint4& u) : x(u.x), y(u.y), z(u.z), w(u.w) {}
     __host__ __device__ __forceinline__ StageU4& operator=(const uint4& u) {
         x = u.x; y = u.y; z = u.z; w = u.w;
         return *this;

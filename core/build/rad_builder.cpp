@@ -646,16 +646,11 @@ void Builder::resolve_bands(OpInfo& oi) {
                 continue;
             }
 
-            /* Scratch sized at r.geom, the frozen geometry the band was selected at. RadArgs
-             * carries no tensors: a scratch hook depends only on geometry, so it can run at
-             * declare. */
+            /* Scratch sized at r.geom plus the plugin's resolved `option.<key>` parameters, the
+             * same options init_instance() delivers. RadArgs carries no tensors, so scratch can run
+             * at declare. */
             if (r.row->info && r.row->info->scratch) {
-                RadArgs a{};
-                a.p          = r.geom.params();
-                a.n_p        = r.geom.n_params();
-                a.rank       = prog_.ctx.rank;
-                a.world_size = prog_.ctx.world_size;
-                int64_t s = r.row->info->scratch(&a);
+                int64_t s = reg_.scratch_size(r, prog_.ctx.rank, prog_.ctx.world_size);
                 if (s < 0)
                     err(RAD_E_SCRATCH, "%s: kernel %s refused to size its scratch for %s: %s",
                         oi.op.c_str(), r.row->info->name, r.geom.str().c_str(),
@@ -690,6 +685,11 @@ void Builder::finish_instances() {
                 prog_.misses.push_back({ oi.op, display_geometry(oi, b).str(), b.span,
                                          b.miss[d], d, oi.index });
                 r = Resolved{};
+                /* Stop initialising further instances once one fails: declare() is already doomed,
+                 * and continuing across multi-rank collectives (e.g. after one rank hits OOM on
+                 * an all-reduce buffer) desynchronises the rendezvous and leaves peers waiting for
+                 * the 60 s barrier timeout on every remaining collective op. */
+                return;
             }
         }
     }
@@ -710,6 +710,26 @@ void Builder::fill_tune_instances() {
             }
 }
 
+/* Runtime hints: op parameters the runtime reads off the op's resolved geometry
+ * (core/runtime/issue.cpp) and no kernel reads, so no op schema declares them. decl_op checks them
+ * by name and type here, keeps them out of the schema check, and then carries them in the geometry
+ * like any fixed parameter. A key the op's own schema declares is that schema's, never a hint. */
+struct RuntimeHint { const char* key; int kind; };
+static constexpr RuntimeHint kRuntimeHints[] = {
+    { "tape_flush", RAD_P_STR },  /* a device op: the play's submission boundary (kTapeFlush) */
+    { "host_async", RAD_P_STR },  /* a host op: started on a thread at the pass's last flush */
+    { "ahead_buf",  RAD_P_INT },  /* the buffer of the next chunk's ids (RowPrefetch::ahead_buf) */
+};
+
+static const RuntimeHint* runtime_hint(const RadOpSchema* own, const char* key) {
+    if (!key) return nullptr;
+    for (int j = 0; own && j < own->n_params; ++j)
+        if (own->params[j].key && std::strcmp(own->params[j].key, key) == 0) return nullptr;
+    for (const RuntimeHint& h : kRuntimeHints)
+        if (std::strcmp(h.key, key) == 0) return &h;
+    return nullptr;
+}
+
 rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
                         const rad_weight* w, int n_w, bool optional) {
     if (finished_) return err(RAD_E_STATE, "decl_op('%s') after declare finished", opname ? opname : "");
@@ -720,8 +740,23 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
      * op (naming the near miss), unknown or repeated key, type mismatch, empty range, and the
      * one-ranged-parameter rule. Its message is written for plugin authors and passed through
      * unchanged. */
+    std::vector<RadParam> kp;   /* the parameters the schema owns: all but the runtime hints */
+    kp.reserve((size_t)n_p);
+    {
+        const RadOpSchema* own = reg_.schema(opname);
+        for (int i = 0; i < n_p; ++i) {
+            const RuntimeHint* h = runtime_hint(own, p[i].key);
+            if (!h) { kp.push_back(p[i]); continue; }
+            if (p[i].kind != h->kind || (h->kind == RAD_P_STR && !p[i].sval))
+                return err(RAD_E_SCHEMA, "%s: runtime hint '%s' must be %s", opname, p[i].key,
+                           h->kind == RAD_P_STR ? "a string" : "an integer");
+            for (int j = 0; j < i; ++j)
+                if (p[j].key && std::strcmp(p[j].key, p[i].key) == 0)
+                    return err(RAD_E_SCHEMA, "%s: parameter '%s' is given twice", opname, p[i].key);
+        }
+    }
     std::string verr;
-    const int v = reg_.validate(opname, p, n_p, &verr);
+    const int v = reg_.validate(opname, kp.data(), (int)kp.size(), &verr);
     if (v < 0) return err(v, "%s", verr.c_str());
 
     const RadOpSchema* sc = reg_.schema(opname);
@@ -947,10 +982,9 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
 int Builder::op_declared(const char* op) const {
     if (kvstream_op_gated(prog_.ctx, op)) return 0; /* kvstream_op_gated */
     if (!op || !reg_.schema(op)) return 0;
-    /* In a heterogeneous fleet process, another architecture's kernel plugin may register a
-     * fused-op schema even though none of its device rows can run on this engine's card. Only
-     * report an op as declared when at least one row survives this registry's device filter. */
-    if (reg_.code_device() >= 0) {
+    /* A host-only engine drops device rows at load. A heterogeneous fleet filters them per
+     * engine. Both retain schemas, so an optional fusion needs a surviving row as well. */
+    if (reg_.no_device_code() || reg_.code_device() >= 0) {
         const auto* rows = reg_.rows_for(op);
         if (!rows || rows->empty()) return 0;
     }
@@ -1586,6 +1620,8 @@ int Builder::declare_restoration(const RadRestorationDecl* d) {
     if (d->clip_frames < 0 || (d->clip_frames == 0) != (d->clip_output == RAD_NULL_HANDLE) ||
         d->clip_output >= prog_.buffers.size())
         return err(RAD_E_INVAL, "a restoration clip needs both clip_frames and clip_output");
+    if (d->clip_history < 0 || d->clip_delay < 0 || (d->clip_history && !d->clip_frames))
+        return err(RAD_E_INVAL, "a streamed restoration clip needs clip_frames and a nonnegative delay");
     if (d->clip_frames) {
         const RadBufDecl& clip = prog_.buffers[d->clip_output].decl;
         if (clip.dtype != RAD_U8 || clip.domain != RAD_DOMAIN_DEVICE || clip.rank != 2 || clip.shape[1] != 3 ||
@@ -1630,6 +1666,11 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             d->rope_hw_scale, (int)d->pad_token, (int)d->pad_multiple);
         return RAD_E_INVAL;
     }
+    if (!(d->rope_ref_t_stride >= 0) || d->max_text_tokens < 0) {
+        err(RAD_E_INVAL, "declare_generator '%s': rope_ref_t_stride %g and max_text_tokens %d "
+                         "must not be negative", nm, d->rope_ref_t_stride, (int)d->max_text_tokens);
+        return RAD_E_INVAL;
+    }
     if (d->latent_channels <= 0 || d->latent_scale <= 0 || d->size_multiple <= 0 ||
         d->size_multiple % d->latent_scale != 0 || d->pixel_channels <= 0 ||
         d->pixel_channels > 4 || d->slot_rows <= 0 || d->max_tokens <= 0 || d->max_refs < 0 ||
@@ -1643,6 +1684,21 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
             (long long)d->latent_scale, (long long)d->size_multiple, (long long)d->pixel_channels,
             (long long)d->slot_rows, (long long)d->max_tokens, (long long)d->default_width,
             (long long)d->default_height, (long long)d->max_lanes);
+        return RAD_E_INVAL;
+    }
+    if (d->min_gen_area < 0 || (d->min_gen_area > 0 && (d->cond_opts & RAD_GEN_COND_INPAINT))) {
+        err(RAD_E_INVAL, "declare_generator '%s': min_gen_area %lld is negative or with masked "
+                         "edits, which a canvas does not serve", nm, (long long)d->min_gen_area);
+        return RAD_E_INVAL;
+    }
+    if (d->ref_short_min < 0 || d->ref_short_min > d->ref_short_max || d->vit_short_min < 0 ||
+        d->vit_short_min > d->vit_short_max || d->ref_crop_top_left < 0 ||
+        d->ref_crop_top_left > 1) {
+        err(RAD_E_INVAL, "declare_generator '%s': references' short edge %lld..%lld, the vision "
+                         "copy's %lld..%lld or ref_crop_top_left %d is out of range", nm,
+            (long long)d->ref_short_min, (long long)d->ref_short_max,
+            (long long)d->vit_short_min, (long long)d->vit_short_max,
+            (int)d->ref_crop_top_left);
         return RAD_E_INVAL;
     }
     if (d->train_steps < 0) {

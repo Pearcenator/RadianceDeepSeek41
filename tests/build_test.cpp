@@ -17,6 +17,7 @@
 #include "build/startup.h"
 #include "mem/kv.h"
 #include "rad_internal.h"
+#include "rad_plugin.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -536,6 +537,62 @@ TEST(schema_mismatches_are_named) {
     CHECK_EQ(b.status(), RAD_E_SCHEMA);
 }
 
+/* Runtime hints (rad_builder.cpp kRuntimeHints) are read by the runtime off the resolved geometry,
+ * not by a kernel, so no schema declares them. Declared the way an architecture plugin does,
+ * through decl_op: accepted, carried into every band's geometry where issue.cpp reads them, and
+ * the kernel picked per band is the one picked without them. A misspelt hint, a hint of the wrong
+ * type and a repeated hint are still refused. */
+TEST(runtime_hints_reach_the_geometry_without_a_schema_entry) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+    rad_weight w = decl_w(b, "w");
+    const rad_op plain = decl_gemm(b, w);
+    const RadParam p[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                           RAD_STR("dtype", "bf16"), RAD_STR("tape_flush", "1"),
+                           RAD_STR("host_async", "1"), RAD_INT("ahead_buf", 7) };
+    const rad_op h = b.decl_op("t_gemm", p, 7, &w, 1);
+    REQUIRE(h != RAD_NULL_HANDLE);
+    CHECK_OK(b.status());
+
+    const OpInfo* o = b.program().op(h);
+    const OpInfo* o0 = b.program().op(plain);
+    REQUIRE_EQ(o->bands.size(), o0->bands.size());
+    int resolved = 0;
+    for (size_t i = 0; i < o->bands.size(); ++i) {
+        const Resolved& r = o->bands[i].dom[RAD_DOMAIN_DEVICE];
+        const Resolved& r0 = o0->bands[i].dom[RAD_DOMAIN_DEVICE];
+        CHECK_EQ((bool)r, (bool)r0);
+        if (!r || !r0) continue;
+        ++resolved;
+        CHECK_EQ(std::string(r.row->info->name), std::string(r0.row->info->name));
+        const char* tf = rad_param_gets(r.geom.params(), r.geom.n_params(), "tape_flush", nullptr);
+        const char* ha = rad_param_gets(r.geom.params(), r.geom.n_params(), "host_async", nullptr);
+        CHECK(tf && std::string(tf) == "1");
+        CHECK(ha && std::string(ha) == "1");
+        long long ab = -1;
+        CHECK(r.geom.get_i("ahead_buf", &ab));
+        CHECK_EQ(ab, 7LL);
+    }
+    CHECK(resolved > 0);
+
+    Builder bad(reg, make_meta(), make_ctx());
+    rad_weight wb = decl_w(bad, "w");
+    const RadParam typo[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                              RAD_STR("dtype", "bf16"), RAD_STR("tape_flushh", "1") };
+    CHECK_EQ(bad.decl_op("t_gemm", typo, 5, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "no parameter 'tape_flushh' in this op's schema"));
+    const RadParam type[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                              RAD_STR("dtype", "bf16"), RAD_INT("host_async", 1) };
+    CHECK_EQ(bad.decl_op("t_gemm", type, 5, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "runtime hint 'host_async' must be a string"));
+    const RadParam twice[] = { RAD_RANGE("M", 1, 8192), RAD_INT("N", 4096), RAD_INT("K", 4096),
+                               RAD_STR("dtype", "bf16"), RAD_INT("ahead_buf", 1),
+                               RAD_INT("ahead_buf", 2) };
+    CHECK_EQ(bad.decl_op("t_gemm", twice, 6, &wb, 1), RAD_NULL_HANDLE);
+    CHECK(has(bad.errors().back(), "'ahead_buf' is given twice"));
+    CHECK_EQ(bad.status(), RAD_E_SCHEMA);
+}
+
 /* declare_scores binds the scored readout: bf16 hidden rows and a bf16 head table of the same
  * width, and the table must COVER the vocabulary — the readout indexes it by token id, and the
  * scheduler's admission bound is meta.n_vocab, so a short table is a device fault waiting in the
@@ -783,6 +840,23 @@ TEST(a_refusing_init_becomes_a_miss_and_not_an_abort) {
     CHECK(b.program().op(h_gemm)->bands[0].dom[RAD_DOMAIN_DEVICE]);
     CHECK_EQ(b.op_resolved(h_eq), 0);
     CHECK_EQ(b.op_resolved(h_gemm), 1);
+}
+
+TEST(init_failure_stops_initialising_later_ops) {
+    NEED_PLUGIN(reg)
+    Builder b(reg, make_meta(), make_ctx());
+
+    rad_weight w = decl_w(b, "w");
+    const RadParam eq[] = { RAD_INT("M", 32), RAD_INT("n", 4096) };
+    rad_op h1 = b.decl_op("t_eq", eq, 2, &w, 1);
+    rad_op h2 = b.decl_op("t_eq", eq, 2, &w, 1);
+    CHECK(h1 == 1);
+    CHECK(h2 == 2);
+
+    const int st = b.finish();
+    CHECK(st < 0);
+    CHECK_EQ((int)b.errors().size(), 1);
+    CHECK(has(b.errors()[0], "init() refused the instance"));
 }
 
 /* ================================================================== scratch and tuning */
@@ -1173,6 +1247,20 @@ TEST(name_map_and_notes_survive_the_plugin) {
 
     rad_note(&b, "%d layers, gqa %d", 48, 8);
     CHECK_EQ(b.program().notes[0], std::string("48 layers, gqa 8"));
+}
+
+/* Host-only engines may still load GPU plugins. Their schemas survive, but a device-only
+ * fusion must not hide the architecture's existing unfused path. */
+TEST(a_host_only_builder_skips_device_only_ops_but_keeps_their_schemas) {
+    Registry reg;
+    reg.set_no_device_code(true);
+    if (load(reg, { "radtest_base" }) < 0) ARTIFACT_MISSING("the test plugins in " + kernels_dir());
+    Builder b(reg, make_meta(), make_ctx());
+
+    CHECK(reg.schema("t_tie") != nullptr);
+    CHECK_EQ(rad_op_declared(&b, "t_tie"), 0);   /* device rows only */
+    CHECK_EQ(rad_op_declared(&b, "t_gemm"), 1);  /* also has a host row */
+    CHECK_EQ(b.status(), RAD_OK);
 }
 
 TEST(the_c_surface_drives_the_builder) {
@@ -1890,6 +1978,51 @@ TEST(a_two_plane_weight_needs_a_kernel_that_joins_its_planes) {
                  "t_lay_host");
         CHECK_OK(b.finish());
         CHECK_EQ(b.program().weight(w)->layout_tag, std::string("tiled"));
+    }
+}
+
+/* A fused op whose device kernels cannot read a weight's stored form (here a two-plane weight that
+ * only the host kernel reads) is declined when declared optionally: no handle, no miss and no
+ * error, so the plugin's unfused ops read the weight instead. Declared plainly, the same op
+ * records the device miss that stops the engine at bringup. */
+TEST(an_optional_op_the_device_kernel_cannot_read_is_declined_without_a_miss) {
+    NEED_EXTRA(reg)
+    auto sources = [](const std::string& name, const Program&, WeightSource* out) -> int {
+        if (name != "w.q") return RAD_E_NOTFOUND;
+        out->enc = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
+        out->rank = 2;
+        out->shape[0] = 256;
+        out->shape[1] = 256;
+        return RAD_OK;
+    };
+    RadWeightDecl d{};
+    d.dtype = RAD_F8E4M3;
+    d.rank = 2;
+    d.shape[0] = 256;
+    d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN;
+    d.group = rad_group_layer(0);
+    const RadParam p[] = { RAD_RANGE("M", 17, 64), RAD_INT("N", 256), RAD_INT("K", 256),
+                           RAD_STR("dtype", "bf16") };
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        b.set_sources(sources);
+        const rad_weight w = b.decl_weight("w.q", &d);
+        CHECK_EQ(b.decl_op("t_lay", p, 4, &w, 1, /*optional=*/true), RAD_NULL_HANDLE);
+        CHECK(b.program().misses.empty());
+        CHECK(b.program().ops.back().optional_declined);
+        CHECK(b.program().ops.back().weights.empty());
+        CHECK(b.errors().empty());
+    }
+    {
+        Builder b(reg, make_meta(), make_ctx());
+        b.set_sources(sources);
+        const rad_weight w = b.decl_weight("w.q", &d);
+        CHECK(b.decl_op("t_lay", p, 4, &w, 1) != RAD_NULL_HANDLE);
+        bool named = false;
+        for (const Program::Miss& m : b.program().misses)
+            if (m.domain == RAD_DOMAIN_DEVICE && m.op == "t_lay") named = true;
+        CHECK(named);
     }
 }
 

@@ -11,12 +11,12 @@ It writes the four arrays as a small safetensors with the GGUF's element types (
 rest U64 in the GGUF, which the core reads as I64):
 
   engram.token_map          I32 [vocab]
-  engram.layer_multipliers  I64 [n_engram_layers * max_ngram]
-  engram.head_vocab_sizes   I64 [n_engram_layers * (max_ngram - 1) * n_heads]
+  engram.layer_multipliers  I64 [n_engram_layers, max_ngram]
+  engram.head_vocab_sizes   I64 [n_engram_layers, (max_ngram - 1) * n_heads]
   engram.head_offsets       I64 [same]   (absolute row offsets into the joined table)
 
-The deepseek41 architecture plugin, which this tree does not include, reads them under these names
-when the checkpoint is the release. Reads config.json and tokenizer.json only (small).
+The deepseek41 architecture plugin reads them under these names (one row per Engram layer) when
+the checkpoint is the release. Reads config.json and tokenizer.json only (small).
 
 usage: python3 scripts/engram_tables.py RELEASE_DIR OUT.safetensors
 """
@@ -169,13 +169,14 @@ def main() -> None:
     offsets = [sum(sizes[:i]) for i in range(len(sizes))]
     mults = [m for row in engram_multipliers(layer_ids, max_ngram, cvocab) for m in row]
 
-    nl = len(layer_ids)
-    tensors = [("engram.token_map", "I32", "<i", token_map, [len(token_map)]),
-               ("engram.layer_multipliers", "I64", "<q", mults, [nl, len(mults) // nl]),
-               ("engram.head_vocab_sizes", "I64", "<q", sizes, [nl, len(sizes) // nl]),
-               ("engram.head_offsets", "I64", "<q", offsets, [nl, len(offsets) // nl])]
+    n_engram = len(layer_ids)
+    heads_per_layer = (max_ngram - 1) * n_heads
+    tensors = [("engram.token_map", "I32", "<i", [len(token_map)], token_map),
+               ("engram.layer_multipliers", "I64", "<q", [n_engram, max_ngram], mults),
+               ("engram.head_vocab_sizes", "I64", "<q", [n_engram, heads_per_layer], sizes),
+               ("engram.head_offsets", "I64", "<q", [n_engram, heads_per_layer], offsets)]
     header, blobs, off = {}, [], 0
-    for name, dt, fmt, vals, shape in tensors:
+    for name, dt, fmt, shape, vals in tensors:
         b = struct.pack(f"<{len(vals)}{fmt[1]}", *vals)
         header[name] = {"dtype": dt, "shape": shape, "data_offsets": [off, off + len(b)]}
         blobs.append(b)

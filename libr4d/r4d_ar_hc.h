@@ -138,10 +138,24 @@ __device__ __forceinline__ void r4d_ar_hc_write_word(const unsigned short* __res
 // reduce. r4d_ar_hc_write_apply is r4d_ar_hc_write_word over those registers: the same values in
 // the same arithmetic, so the same bytes.
 #define R4D_ARHC_MAX 8
+struct R4dArI4 {
+  int x, y, z, w;
+  __host__ __device__ R4dArI4() = default;
+  __host__ __device__ constexpr R4dArI4(int a, int b, int c, int d) : x(a), y(b), z(c), w(d) {}
+  __host__ __device__ __forceinline__ explicit R4dArI4(const int4& u) : x(u.x), y(u.y), z(u.z), w(u.w) {}
+  __host__ __device__ __forceinline__ R4dArI4& operator=(const int4& u) {
+    x = u.x; y = u.y; z = u.z; w = u.w;
+    return *this;
+  }
+  __host__ __device__ __forceinline__ operator int4() const { return make_int4(x, y, z, w); }
+};
+// pearce: the gains are held as the raw bf16 (2 bytes, widened at apply) and the capacity is a
+// template argument, so a kernel with fewer streams holds fewer registers; the stream words use
+// upstream's R4dArI4 (2.10.1).
 template <int NMAX = R4D_ARHC_MAX>
 struct R4dArHcPreN {
   unsigned short g_raw[NMAX];
-  int4           hv[NMAX];
+  R4dArI4        hv[NMAX];
 };
 using R4dArHcPre = R4dArHcPreN<R4D_ARHC_MAX>;
 
@@ -152,9 +166,43 @@ __device__ __forceinline__ void r4d_ar_hc_write_load(const unsigned short* __res
                                                      R4dArHcPreN<NMAX>& p) {
 #pragma unroll
   for (int c = 0; c < NMAX; ++c) {
+    if (c < hc) {
+      p.g_raw[c] = inj[(long)row * irow + c];
+      p.hv[c] = R4dArI4(*reinterpret_cast<const int4*>(h + (long)row * hrow + (long)c * n + i0));
+    } else {
+      p.g_raw[c] = 0;
+      p.hv[c] = R4dArI4(0, 0, 0, 0);
+    }
+  }
+}
+template <int NMAX>
+__device__ __forceinline__ void r4d_ar_hc_write_apply_i4(unsigned short* __restrict__ h, int row,
+                                                         int i0, int n, int hc, long hrow,
+                                                         const int4& yw, R4dArHcPreN<NMAX>& p) {
+  const unsigned int yu[4] = {(unsigned int)yw.x, (unsigned int)yw.y,
+                              (unsigned int)yw.z, (unsigned int)yw.w};
+  float v[8];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    v[2 * q + 0] = bf2f((unsigned short)(yu[q] & 0xFFFFu));
+    v[2 * q + 1] = bf2f((unsigned short)(yu[q] >> 16));
+  }
+#pragma unroll
+  for (int c = 0; c < NMAX; ++c) {
     if (c >= hc) break;
-    p.g_raw[c] = inj[(long)row * irow + c];
-    p.hv[c] = *reinterpret_cast<const int4*>(h + (long)row * hrow + (long)c * n + i0);
+    const float gc = bf2f(p.g_raw[c]);
+    const R4dArI4 hw = p.hv[c];
+    const unsigned int hu[4] = {(unsigned int)hw.x, (unsigned int)hw.y,
+                                (unsigned int)hw.z, (unsigned int)hw.w};
+    unsigned int ou[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const unsigned short lo = f2bf(bf2f((unsigned short)(hu[q] & 0xFFFFu)) + gc * v[2 * q + 0]);
+      const unsigned short hi = f2bf(bf2f((unsigned short)(hu[q] >> 16))     + gc * v[2 * q + 1]);
+      ou[q] = (unsigned int)lo | ((unsigned int)hi << 16);
+    }
+    *reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0) =
+        make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
   }
 }
 template <int NMAX>
@@ -162,17 +210,9 @@ __device__ __forceinline__ void r4d_ar_hc_write_apply(unsigned short* __restrict
                                                       int i0, int n, int hc, long hrow,
                                                       const unsigned short* yv,
                                                       R4dArHcPreN<NMAX>& p) {
-  float v[8];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) v[j] = bf2f(yv[j]);
-#pragma unroll
-  for (int c = 0; c < NMAX; ++c) {
-    if (c >= hc) break;
-    const float gc = bf2f(p.g_raw[c]);
-    int4 hv = p.hv[c];
-    unsigned short* he = reinterpret_cast<unsigned short*>(&hv);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) he[j] = f2bf(bf2f(he[j]) + gc * v[j]);
-    *reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0) = hv;
-  }
+  const int4 yw = make_int4((int)((unsigned int)yv[0] | ((unsigned int)yv[1] << 16)),
+                            (int)((unsigned int)yv[2] | ((unsigned int)yv[3] << 16)),
+                            (int)((unsigned int)yv[4] | ((unsigned int)yv[5] << 16)),
+                            (int)((unsigned int)yv[6] | ((unsigned int)yv[7] << 16)));
+  r4d_ar_hc_write_apply_i4<NMAX>(h, row, i0, n, hc, hrow, yw, p);
 }

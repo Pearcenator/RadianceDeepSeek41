@@ -1021,115 +1021,6 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
     if (CH::on) r4d_chain_done();
 }
 
-/* Prefill fast path for mhc_mix: the same waves, rows, column order and unfused adds as
- * mix_split_kernel, with the chunk's R x 1024 h values converted to float once into LDS instead of
- * every wave reloading and re-converting the same bf16 rows from global. */
-template <int HC, int R, int WV, int TS, class CH>
-__global__ __launch_bounds__(32 * WV) void mix_split_lds_kernel(const uint16_t* h, long hp,
-                                                                const float* fn, long fp,
-                                                                float* part, int width, int chunks,
-                                                                long rows) {
-    if (CH::on) r4d_chain_wait();
-    constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
-    __shared__ float sh[R][kMixCols];
-    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
-    const int c0 = chunk * kMixCols;
-    const float* wr[JW];
-#pragma unroll
-    for (int q = 0; q < JW; ++q) {
-        const int j = wave + WV * q;
-        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
-    }
-    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
-        const long r0 = g * R;
-        const int nr = (int)(rows - r0 < R ? rows - r0 : R);
-        constexpr int UNITS = R * (kMixCols / 8);
-#pragma unroll 1
-        for (int u = threadIdx.x; u < UNITS; u += 32 * WV) {
-            const int r = u / (kMixCols / 8);
-            const int off = (u - r * (kMixCols / 8)) * 8;
-            const int col = c0 + off;
-            if (r < nr && col < width) {
-                const uint4 raw = *reinterpret_cast<const uint4*>(h + (r0 + r) * hp + col);
-                sh[r][off + 0] = ds_bf((uint16_t)(raw.x & 0xffffu));
-                sh[r][off + 1] = ds_bf((uint16_t)(raw.x >> 16));
-                sh[r][off + 2] = ds_bf((uint16_t)(raw.y & 0xffffu));
-                sh[r][off + 3] = ds_bf((uint16_t)(raw.y >> 16));
-                sh[r][off + 4] = ds_bf((uint16_t)(raw.z & 0xffffu));
-                sh[r][off + 5] = ds_bf((uint16_t)(raw.z >> 16));
-                sh[r][off + 6] = ds_bf((uint16_t)(raw.w & 0xffffu));
-                sh[r][off + 7] = ds_bf((uint16_t)(raw.w >> 16));
-            } else {
-                sh[r][off + 0] = 0.0f;
-                sh[r][off + 1] = 0.0f;
-                sh[r][off + 2] = 0.0f;
-                sh[r][off + 3] = 0.0f;
-                sh[r][off + 4] = 0.0f;
-                sh[r][off + 5] = 0.0f;
-                sh[r][off + 6] = 0.0f;
-                sh[r][off + 7] = 0.0f;
-            }
-        }
-        __syncthreads();
-        float acc[JW + 1][R];
-#pragma unroll
-        for (int q = 0; q <= JW; ++q)
-#pragma unroll
-            for (int r = 0; r < R; ++r) acc[q][r] = 0.0f;
-        auto walk = [&](auto full, auto sq) {
-            constexpr bool FULL = decltype(full)::value, SQ = decltype(sq)::value;
-#pragma unroll 1
-            for (int t0 = 0; t0 < kMixCols / 32; t0 += TS) {
-                float v[TS][R], w[TS][JW];
-#pragma unroll
-                for (int u = 0; u < TS; ++u) {
-                    const int col = c0 + (t0 + u) * 32 + lane;
-                    const bool in = FULL || col < width;
-                    const int cc = in ? col : 0;
-                    const int ri = (t0 + u) * 32 + lane;
-#pragma unroll
-                    for (int r = 0; r < R; ++r) v[u][r] = sh[r][ri];
-#pragma unroll
-                    for (int q = 0; q < JW; ++q) {
-                        const float x = wr[q][cc];
-                        w[u][q] = in ? x : 0.0f;
-                    }
-                }
-#pragma unroll
-                for (int u = 0; u < TS; ++u) {
-#pragma unroll
-                    for (int q = 0; q < JW; ++q)
-#pragma unroll
-                        for (int r = 0; r < R; ++r) acc[q][r] += v[u][r] * w[u][q];
-                    if (SQ)
-#pragma unroll
-                        for (int r = 0; r < R; ++r) acc[JW][r] += v[u][r] * v[u][r];
-                }
-            }
-        };
-        const bool full = c0 + kMixCols <= width, sq = wave == MIX % WV;
-        if (full) {
-            if (sq) walk(std::true_type{}, std::true_type{});
-            else walk(std::true_type{}, std::false_type{});
-        } else {
-            if (sq) walk(std::false_type{}, std::true_type{});
-            else walk(std::false_type{}, std::false_type{});
-        }
-#pragma unroll
-        for (int q = 0; q <= JW; ++q) {
-            const int j = q < JW ? wave + WV * q : MIX;
-            if (q < JW ? j >= MIX : !sq) continue;
-#pragma unroll
-            for (int r = 0; r < R; ++r) {
-                const float s = r4d_wave_sum(acc[q][r]);
-                if (!lane && r < nr) part[((r0 + r) * S + j) * chunks + chunk] = s;
-            }
-        }
-        __syncthreads();
-    }
-    if (CH::on) r4d_chain_done();
-}
-
 #define DS_MIX_FINISH_PARAMS                                                                       \
     const float* part, int chunks, MixOut o, long rows
 template <int HC>
@@ -1247,32 +1138,18 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     if (scratch && scratch_bytes >= need) {
         float* part = (float*)scratch;
         // Rows a wave keeps (its sums' registers), and the fastest split per height on gfx1201
-        // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight.
+        // (n 5120, hc 4): one row up to 8, four rows 4 steps up to 24, then eight (measured faster
+        // on gfx1201 silicon at rows=4096/8192 than LDS staging because L2 serves h at 3x occupancy).
         constexpr int RB = HC <= 4 ? 8 : HC <= 6 ? 4 : 2, RM = RB < 4 ? RB : 4;
-        bool lds = false;
-        int rc = 0;
-        if constexpr (HC == 4) {
-            if (pf_small_on() && rows >= 64 && (o.width % kMixCols) == 0 &&
-                (h.stride[0] % 8) == 0 && (((uintptr_t)h.data) & 15) == 0) {
-                rc = R4D_CH_EMIT(chain, stream, (mix_split_lds_kernel<HC, RB, 8, 4, CH>),
-                                 dim3((unsigned)chunks, grid_rows((rows + RB - 1) / RB)), dim3(256),
-                                 0, (const uint16_t*)h.data, (long)h.stride[0],
-                                 (const float*)fn.data, (long)fn.stride[0], part, o.width,
-                                 (int)chunks, rows);
-                lds = true;
-            }
-        }
-        if (!lds) {
 #define MIX_SPLIT(RS, TS)                                                                          \
     R4D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
                 dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
                 (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
                 (long)fn.stride[0], part, o.width, (int)chunks, rows)
-            rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
-                 : rows <= 24 ? MIX_SPLIT(RM, 4)
-                              : MIX_SPLIT(RB, 4);
+        const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
+                     : rows <= 24 ? MIX_SPLIT(RM, 4)
+                                  : MIX_SPLIT(RB, 4);
 #undef MIX_SPLIT
-        }
         if (rc < 0) return rc;
         return R4D_CH_EMIT(chain, stream, (mix_finish_kernel<HC, CH>), dim3(fin), dim3(128), 0,
                            (const float*)part, (int)chunks, o, rows);
@@ -1816,13 +1693,14 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
             int code;
             if (cdt == RAD_I8) {
                 code = (int)(int8_t)row[i];
-            } else if (cdt == RAD_U8) {
+            } else if (cdt == RAD_U8 || cdt == RAD_F8E4M3) {
                 code = (int)row[i];
             } else {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = table ? ds_ld(tdt, table, code) : (float)code;
+            const float v = table ? ds_ld(tdt, table, code)
+                : cdt == RAD_F8E4M3 ? ds_e4m3((uint32_t)code) : (float)code;
             val = v * ds_ld(sdt, scale, id * sp + (long)(i / G) * ss) * mult;
         }
         x[m * xp + i] = ds_bf16(val);
@@ -1858,9 +1736,11 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
         sc.shape[1] != E / G)
         return R4D_NO(RAD_E_SHAPE);
     const uint32_t cdt = cd.dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : 0;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+        : (cdt == RAD_U8 || cdt == RAD_I8 || cdt == RAD_F8E4M3) ? 8 : 0;
     if (!bits) return R4D_NO(RAD_E_DTYPE);
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || rad_tensor_numel(&tb) < (int64_t)1 << bits))
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || cdt == RAD_F8E4M3 ||
+                rad_tensor_numel(&tb) < (int64_t)1 << bits))
         return R4D_NO(RAD_E_DTYPE);
     if (!float_plane_dt(sc.dtype) || (tab && !table_dt(tb.dtype)) || tok.dtype != RAD_I32 ||
         x.dtype != RAD_BF16)
@@ -2469,16 +2349,17 @@ __device__ __forceinline__ void post_collapse_norm_hq_run(DS_POST_COLLAPSE_NORM_
 #pragma unroll
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = i0 + (uint32_t)c * THR;
-            const float xf = ds_bf((uint16_t)xi[c]);
+            const float xf = bf16_to_f32((uint16_t)xi[c]);
             float vc = 0;
 #pragma unroll
             for (int k = 0; k < HCM; ++k)
                 if (k < hc) {
-                    float acc = pok[k] * xf;
+                    float acc = 0;
 #pragma unroll
                     for (int j = 0; j < HCM; ++j)
-                        if (j < hc) acc += cjk[j][k] * ds_bf((uint16_t)hv[c][j]);
-                    const uint16_t ob = ds_bf16(acc);
+                        if (j < hc) acc += cjk[j][k] * bf16_to_f32((uint16_t)hv[c][j]);
+                    acc += pok[k] * xf;
+                    const uint16_t ob = f32_to_bf16(acc);
                     if (i < n) outr[(long)k * n + i] = ob;
                     vc += pk[k] * ds_bf(ob);
                 }

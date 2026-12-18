@@ -40,11 +40,11 @@ int Ctx::init(const CtxDesc& d) {
      * (runtime/rowprefetch.h). The scratch is sized once, off the step path. */
     row_prefetch_on_ = d.row_prefetch;
     rowpf_.reserve(4096);
-    /* Engram gather-ahead (issue.cpp): off unless set in the environment; the arch declares the
-     * ahead ids and the gather's ahead_buf param only when its own flag is on. */
+    /* Engram gather-ahead (issue.cpp): on by default unless RADIANCE_DS41_ENGRAM_GATHER_AHEAD=0;
+     * the arch declares the ahead ids and the gather's ahead_buf param only when its own flag is on. */
     gather_ahead_on_ = [] {
         const char* v = std::getenv("RADIANCE_DS41_ENGRAM_GATHER_AHEAD");
-        return v && *v && std::strcmp(v, "0") != 0;
+        return !v || !*v || std::strcmp(v, "0") != 0;
     }();
 
     /* The rank owns one device. Set it here so allocation lands on the right card, and again from

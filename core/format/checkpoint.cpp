@@ -5119,8 +5119,10 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         return refuse(RAD_E_NOTFOUND, "it needs checkpoint tensor " + names +
                                       ", which is not in " + ck.path());
     }
+    const SrcTensor *ic = nullptr, *is = nullptr;
+    std::string iw;
     if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
-        ck.imports_at(a->name) != Checkpoint::Import::None ||
+        ck.import_piece(a->name, &ic, &is, &iw) != RAD_E_NOTFOUND ||
         ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
         a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
         rad_dtype_bits(a->rad_dtype) < 8) {

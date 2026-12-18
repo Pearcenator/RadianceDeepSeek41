@@ -4111,14 +4111,31 @@ TEST(engram_gather_ahead_handles_a_short_last_chunk) {
     e.f.ctx.shutdown();
 }
 
-TEST(engram_gather_ahead_does_not_schedule_in_decode_mixed_or_off_by_default) {
+TEST(engram_gather_ahead_is_on_by_default_and_skips_decode_mixed_or_explicit_zero) {
     if (!rad::device_is_host()) SKIP("host gather runs on the host backend's host domain");
     const int T = 4, H = 2, E = 4, rows = 8;
     const int32_t ids0[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
     const int32_t ids1[2] = { 7, 0 };
     ga_reset();
     {
+        /* Default (unset): gather-ahead schedules on chunk 0 and hits on chunk 1. */
         ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", nullptr);
+        GaEnv e(T, H, E, rows, 2);
+        g_ga_ahead_ptr = ids0;
+        REQUIRE_EQ(e.start(), RAD_OK);
+        std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+        CHECK_OK(e.run(T, 0, /*write_ahead*/ true, T, 2));
+        std::memcpy(e.f.ctx.buf_ptr(e.ib), ids0, sizeof ids0);
+        CHECK_OK(e.run(T, 1, /*write_ahead*/ false, 0, 2));
+        CHECK_EQ(e.f.ctx.gather_ahead_jobs(), (int64_t)1);
+        CHECK_EQ(e.f.ctx.gather_ahead_hits(), (int64_t)1);
+        CHECK(e.check_out(ids0, T));
+        e.f.ctx.shutdown();
+    }
+    ga_reset();
+    {
+        /* Explicit 0: disabled. */
+        ScopedEnv env("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "0");
         GaEnv e(T, H, E, rows, 2);
         g_ga_ahead_ptr = ids0;
         REQUIRE_EQ(e.start(), RAD_OK);

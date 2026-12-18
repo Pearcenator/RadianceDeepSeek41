@@ -9,9 +9,8 @@
 # Start the server with RADIANCE_DS41_CHAIN=1. The lossless layer-20 prefill skip needs no
 # environment variable (it is on unless RADIANCE_DS41_CED_SKIP=0). At 2,048-token chunks with
 # an 8,192-token checkpoint interval at most 2 of 4 chunks skip layer 21 and up, and a
-# follow-up turn resumes from the last boundary, so it re-reads at most 8,192 tokens of the
-# conversation; a conversation
-# shorter than one interval has no resume point at all and re-reads from the start.
+# follow-up turn resumes from the tail window snapshot (from 528 tokens up under
+# prefix-resume: nearest) or the last 8,192-token interval boundary.
 #
 # 32768-token context at 2 sequences keeps the KV cache at 0.1 GiB a card (2.2 KiB a token).
 # --host-mib leaves 10 GiB of this host outside the pinned pools for the OS and the page cache of
@@ -26,7 +25,7 @@ server:
   kernels: libr4d,spechub,libavx,libgeneric,libref
 memory:
   gpu-memory-mib: 32256
-  host-mib: 55296
+  host-mib: 55296          # pin budget; lower this (not host-pool-mib) on smaller RAM hosts
 models:
   deepseek-v4.1-flash:
     aliases: [deepseek41, deepseek-v4.1-flash-1214]
@@ -36,11 +35,13 @@ models:
     tp: 3
     tp-wire: exact
     placement: expert_tiered
+    place-shadow-slots: 8
+    place-turnover-floor: 8
     draft-expert-placement: auto
     embedding-placement: ram
     vision-tower-placement: ram     # read once per image; on the card it costs 926 MiB of VRAM
     ngram-placement: disk
-    host-pool-mib: 51078
+    host-pool-mib: 51078   # holds non-VRAM experts across all ranks; do not lower below this
     weights-disk-tier: true         # only overflow lands here; see the disk share above
     expert-profile: /models/ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245

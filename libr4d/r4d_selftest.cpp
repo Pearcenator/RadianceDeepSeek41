@@ -170,6 +170,10 @@ struct Plugin {
     void (*pin_ar_stages)(int) = nullptr;
     void (*pin_ar_form)(int) = nullptr;
     void (*pin_ar4_form)(int) = nullptr;
+    /* One rank's card-to-card traffic counters (kernelcommon/rad_ar_entry.h, ar_traffic_rank):
+     * `routes` takes calls and payload bytes for each wire form, so a case can tell which form the
+     * entry actually took rather than trusting the capability flags. */
+    int (*traffic_rank)(int, long long*, int, long long*, int, long long*) = nullptr;
     int (*record)(const void**, int) = nullptr;
     void (*ar8_settings)(const R4DAr8Settings*) = nullptr;
     /* The two gates on a bounded all-reduce slot, read from the plugin rather than restated here:
@@ -286,6 +290,7 @@ static bool load(Plugin* pl, const char* path) {
     okall &= sym(pl->h, "r4d_ar_coded_stages_pin", &pl->pin_ar_stages);
     okall &= sym(pl->h, "r4d_ar_form_pin", &pl->pin_ar_form);
     okall &= sym(pl->h, "r4d_ar4_form_pin", &pl->pin_ar4_form);
+    okall &= sym(pl->h, "r4d_ar_traffic_rank", &pl->traffic_rank);
     okall &= sym(pl->h, "r4d_record_dispatches", &pl->record);
     okall &= sym(pl->h, "r4d_ar8_test_settings", &pl->ar8_settings);
     okall &= sym(pl->h, "r4d_ar_init_windows", &pl->ar_init_windows);
@@ -11485,6 +11490,45 @@ void iota_cases(const Plugin& pl) {
 }
 
 
+/* Compare the register selection with a stable sort, including ties across
+ * chunks, masked blocks, BF16 and FP32 scores and a row shorter than K. */
+void ds41_topk_cases(const Plugin& pl) {
+    FIND_ROW_OR_RETURN(r, pl, "ds41_index_topk");
+    constexpr int M = 3, K = 512;
+    for (int width : { 2048, 8191, 24577, 131072 }) {
+        const int words = (width + 255) / 256;
+        std::vector<int32_t> mask(M * words, 0x55555555);
+        std::vector<int32_t> pos = { width - 1, width - 3, 127 };
+        std::vector<float> scores(M * width);
+        std::vector<int32_t> want(M * K, -1);
+        for (int m = 0; m < M; ++m) {
+            std::vector<int32_t> ids;
+            float* row = scores.data() + m * width;
+            for (int j = 0; j < width; ++j) {
+                row[j] = m == 1 ? (j % 7997) * 0.00001f : (float)(j % 13 - 6);
+                if (j % 71 == 0) row[j] = -std::numeric_limits<float>::infinity();
+                if (j % 97 == 0) row[j] = std::numeric_limits<float>::quiet_NaN();
+                if (j <= pos[m] && (j / 8) % 2 == 0 && std::isfinite(row[j])) ids.push_back(j);
+            }
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
+            if (ids.size() > K) ids.resize(K);
+            std::sort(ids.begin(), ids.end());
+            std::copy(ids.begin(), ids.end(), want.begin() + m * K);
+        }
+        void* ds = up_f32(scores), *dk = up_i32(mask), *dp = up_i32(pos), *out = dalloc(M * K * 4);
+        if (!ds || !dk || !dp || !out) { ok("ds41 index_topk", false, "alloc"); return; }
+        for (int chain : { 0, 1 }) {
+            st_memset(out, 0x55, M * K * 4);
+            const int rc = launch(r, { T(ds, RAD_F32, { M, width }), T(dk, RAD_I32, { M, words }),
+                                       T(dp, RAD_I32, { M }), T(out, RAD_I32, { M, K }) },
+                                  { PI("M", M), PI("width", width), PI("topk", K), PI("ratio", 1),
+                                    PI("block", 8), PI("chain", chain) });
+            ok(fmt("ds41 index_topk width %d chain %d", width, chain).c_str(),
+               rc == RAD_OK && down_i32(out, M * K) == want, fmt("rc %d", rc));
+        }
+    }
+}
+
 /* DeepSeek-V4.1's E4M3 KV entries (rad_kv_fp8.h). entry_store packs each entry on the device into
  * the bytes the host packer gives; attn_sparse_sink (latent_format e4m3_e4m3_16) and index_score
  * (key_format e4m3_ue8m0_32) over that E4M3 cache give the bf16 cache's outputs bit for bit, in
@@ -11645,9 +11689,9 @@ void attn_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t to
 }
 
 /* index_score at M rows of H index heads over NE compressed keys. */
-void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio) {
+void score_case(const Plugin& pl, int64_t M, int64_t H, int64_t ratio, int64_t NE = 600) {
     FIND_ROW_OR_RETURN(r, pl, "ds41_index_score_d128_bf16");
-    const int64_t D = 128, NE = 600, P0 = 2000;
+    const int64_t D = 128, P0 = 2000;
     const std::vector<int32_t> perm = perm_of(NE);
     const Caches c = store(pl, "index keys", RAD_KVF_E4M3_UE8M0_32, NE, D, ratio, perm);
     if (!c.ok) return;
@@ -11711,6 +11755,9 @@ void ds41_fp8_kv_cases(const Plugin& pl, bool attn, bool score) {
         }
         if (score) {
             kvf8::score_case(pl, 1, 32, ratio);
+            /* Streamed FP8 decode, including unreachable keys and a partial block. */
+            kvf8::score_case(pl, 3, 32, ratio, 2051);
+            kvf8::score_case(pl, 8, 32, ratio, 2048);
             kvf8::score_case(pl, 3, 1, ratio);
             kvf8::score_case(pl, 3, 2, ratio);
             kvf8::score_case(pl, 5, 64, ratio);
@@ -32132,7 +32179,7 @@ static void ds41_cn_hq_case(const Plugin& pl, const char* name) {
             auto rnd = [&]() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; };
             auto bfv = [&](int64_t cnt) {
                 std::vector<uint16_t> v((size_t)cnt);
-                for (uint16_t& e : v) e = h_to_bf16(((int64_t)(rnd() % 2001) - 1000) / 512.0f);
+                for (uint16_t& e : v) e = h_to_bf16(((int64_t)(rnd() % 2001) - 1000) / 509.0f);
                 return v;
             };
             auto f32v = [&](int64_t cnt, uint64_t span, int64_t off, float div) {
@@ -32141,9 +32188,9 @@ static void ds41_cn_hq_case(const Plugin& pl, const char* name) {
                 return v;
             };
             const std::vector<uint16_t> hx = bfv(M * n), hh = bfv(M * hc * n);
-            const std::vector<float> hpost = f32v(M * hc, 401, 200, 128.0f);
-            const std::vector<float> hcomb = f32v(M * hc * hc, 201, 0, 256.0f);
-            const std::vector<float> hpre = f32v(M * hc, 301, 100, 256.0f);
+            const std::vector<float> hpost = f32v(M * hc, 401, 200, 127.0f);
+            const std::vector<float> hcomb = f32v(M * hc * hc, 201, 0, 257.0f);
+            const std::vector<float> hpre = f32v(M * hc, 301, 100, 251.0f);
             std::vector<float> w32((size_t)n);
             std::vector<uint16_t> w16((size_t)n);
             for (int64_t c = 0; c < n; ++c) {
@@ -32840,6 +32887,7 @@ struct ArPatternRun {
     const char* dtype; std::vector<int64_t> sizes; int oop;
     std::vector<int> pieces = {};      /* per size, as ArPattern::pieces */
     int form = -1;                     /* as ArPattern::form */
+    int overlap = 0;                   /* as ArPattern::overlap: 1 for the lane rows */
 };
 
 /* Starts one ArPattern thread a rank, the ranks sharing a barrier when they share a card. */
@@ -32863,7 +32911,7 @@ static bool ar_pattern_check(const RadKernelInfo* row, const std::vector<int>& d
     std::vector<ArPattern> t((size_t)world);
     for (ArPattern& x : t) {
         x.row = row; x.dtype = run.dtype; x.sizes = run.sizes; x.out_of_place = run.oop;
-        x.pieces = run.pieces; x.form = run.form;
+        x.pieces = run.pieces; x.form = run.form; x.overlap = run.overlap;
     }
     ar_pattern_run(t, devs);
     const std::string what = name + " " + run.dtype;
@@ -33125,6 +33173,86 @@ static void ar_wide_weighted(const Plugin& pl, const std::vector<int>& devs, con
            as_wanted == W,
            std::to_string(as_wanted) + " of 8 ranks as expected, rc " +
                std::to_string(t[0].rc_launch));
+    }
+}
+
+/* ---- four ranks under a forced shard table: the plain and the coded two-shot ----------------
+ * ar4_settle gives a box whose four links are not equal a shard weight table (1,0,1,0 for two x8
+ * and two x4 slots), and until this PR the four-rank exact two-shot took the coded wire form only
+ * when no table existed (!weights && want_coded), so such a box never ran it. The table is forced
+ * here through the diagnostic override R4D_AR4_SHARD_WEIGHTS (read in ar4_settle, applied on every
+ * rank before anything is sized, documented as a diagnostic), and every arm is held to the fold on
+ * all four ranks: the table changes which link a word crosses, never the result. 1,0,1,0 and
+ * 0,1,0,1 leave two ranks with a zero-length shard; 2,1,2,1 and 3,1,1,1 are uneven but non-empty;
+ * "" is the even split as the engine runs it today and is the arm the others must equal.
+ *
+ * Sizes: 64 (below the row's 262144-byte coded floor, which the plain weighted form carries), 5120
+ * and 30720 and 491520 (one, six and 96 rows at 5120), 5128 (a whole number of 16-byte words but
+ * not a multiple of 64, so the coded form must refuse it and the plain weighted form carry it),
+ * 131072 (the coded floor), 3999936, 4000000 and 4000064 (either side of the two-piece threshold).
+ * 8192 rows (41,943,040) is left out on purpose: 2*(n*2)/4 is over the 32 MiB slot this box's init
+ * sizes, so both weighted forms refuse it by design (RAD_E_SCRATCH), which the plain form's own
+ * case already covers. The lane row (tArTs4Lane, `lane ? 16L : c.nblocks`) is driven as its own row
+ * at its 64-element minimum and at the coded floor. */
+static void ar4_coded_w(const Plugin& pl, const std::vector<int>& devs, const char* name) {
+    const char* what = "ar4 coded weighted two-shot";
+    if (devs.size() < 4) { skip(what, "needs four cards"); return; }
+    FIND_ROW_OR_RETURN(row, pl, name);
+    if (!ar_peer_path_ok(devs, 4)) {
+        skip(what, "no peer path between the four cards (device.p2p)");
+        return;
+    }
+    static const char* const kTables[] = { "", "1,0,1,0", "0,1,0,1", "2,1,2,1", "3,1,1,1" };
+    static const int64_t kSizes[] = { 64, 5120, 5128, 30720, 131072, 491520,
+                                      3999936, 4000000, 4000064 };
+    const std::vector<int64_t> sizes(kSizes, kSizes + (int)(sizeof(kSizes) / sizeof(kSizes[0])));
+    const std::string at0 = std::string(what) + " " + (name ? name : "") + " table ";
+    for (const char* table : kTables) {
+        if (*table) setenv("R4D_AR4_SHARD_WEIGHTS", table, 1);
+        else unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        const ArPatternRun run = { "bf16", sizes, 0 };
+        const bool up = ar_pattern_check(row, devs, at0 + (*table ? table : "even"), 4, run);
+        unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        if (!up) return;
+    }
+    /* The route counters say which form ran (r4d_ar_traffic_rank; route 2 is the coded two-shot),
+     * so a silent fallback cannot pass for coverage. One table-forced message at the coded floor,
+     * where the entry prefers the coded form, must take that route on rank 0. */
+    if (pl.traffic_rank) {
+        long long c[10] = { 0 };
+        const int got = pl.traffic_rank(0, nullptr, 0, c, 5, nullptr);
+        const long long before = got >= 3 ? c[4] : -1;
+        setenv("R4D_AR4_SHARD_WEIGHTS", "1,0,1,0", 1);
+        const ArPatternRun one = { "bf16", { 131072 }, 0 };
+        const bool up = ar_pattern_check(row, devs, std::string(what) + " coded weighted route", 4, one);
+        unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        long long d[10] = { 0 };
+        const int got2 = pl.traffic_rank(0, nullptr, 0, d, 5, nullptr);
+        const long long after = got2 >= 3 ? d[4] : -1;
+        ok("ar4 coded weighted two-shot takes the coded weighted route",
+           up && before >= 0 && after > before,
+           "route 2 calls " + std::to_string(before) + " -> " + std::to_string(after));
+    } else {
+        skip("ar4 coded weighted two-shot route", "the plugin has no r4d_ar_traffic_rank");
+    }
+    /* The lane form is its own row (tArTs4Lane), whose table does not declare `overlap`, so drive
+     * that row rather than passing it to the whole one. Its 16 blocks and its 64-element minimum
+     * are the two boundaries the coded form's block clamp and its group size meet first. */
+    const RadKernelInfo* lane_row = find(pl, "ar_twoshot_4rank_exact_lane");
+    if (!lane_row) {
+        skip("ar4 coded weighted two-shot, lane", "no ar_twoshot_4rank_exact_lane row");
+        return;
+    }
+    for (const char* table : { "", "1,0,1,0", "2,1,2,1" }) {
+        if (*table) setenv("R4D_AR4_SHARD_WEIGHTS", table, 1);
+        else unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        ArPatternRun run = { "bf16", { 64, 131072 }, 0 };
+        run.overlap = 1;
+        const bool up = ar_pattern_check(lane_row, devs,
+                                        std::string(what) + " lane table " +
+                                            (*table ? table : "even"), 4, run);
+        unsetenv("R4D_AR4_SHARD_WEIGHTS");
+        if (!up) return;
     }
 }
 
@@ -35123,6 +35251,100 @@ static void embed_lookup_q_case(const Plugin& pl) {
     }
     for (void* h : pinned) hip_ck(hipHostFree(h), "hipHostFree", __LINE__);
     ok(what, bad.empty(), bad);
+}
+
+/* embed_lookup_planes over E4M3 codes with an e8m0 scale per 32 (DeepSeek-V4.1-Flash-1214's Engram
+ * table as it ships) against a host gather through the host side's own conversions, to the bit:
+ * rad_f32_to_bf16(rad_fp8e4m3_to_f32(code) * rad_e8m0_to_f32(scale) * mult), libref's product.
+ * Every code but the two NaNs, scales from 2^-127 (subnormal products) to 2^7, a multiplier, a
+ * vocabulary slice, padding (-1) and an id past the slice, both writing a zero row. A table beside
+ * E4M3 codes is refused. */
+static void embed_lookup_planes_fp8_case(const Plugin& pl) {
+    if (!sel("embed_lookup_planes_bf16")) return;
+    const char* what = "embed_lookup_planes E4M3 codes, e8m0 scale vs a host gather, to the bit";
+    const RadKernelInfo* r = require_row(pl, "embed_lookup_planes_bf16", what); if (!r) return;
+
+    const int64_t V = 1031, E = 256, G = 32, M = 37, voff = 5;
+    const float mult = 0.375f;
+    std::vector<uint8_t> codes((size_t)(V * E)), sc((size_t)(V * E / G));
+    for (int64_t i = 0; i < V * E; ++i) {
+        uint8_t c = (uint8_t)(i * 167 + i / 256);
+        if ((c & 0x7F) == 0x7F) c ^= 0x01;                    /* 0x7F and 0xFF are NaN */
+        codes[(size_t)i] = c;
+    }
+    for (int64_t i = 0; i < V * E / G; ++i) sc[(size_t)i] = (uint8_t)((i * 7) % 135);
+    std::vector<int32_t> ids((size_t)M);
+    for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = (int32_t)(voff + (m * 131 + 7) % V);
+    ids[3] = -1;
+    ids[7] = (int32_t)(voff + V);
+    ids[11] = (int32_t)(voff + V - 1);
+
+    void *d_tok = dput(ids), *d_cd = dput(codes), *d_sc = dput(sc);
+    void* d_tab = dalloc(256 * 4);
+    void* d_x = dalloc((size_t)(M * E * 2));
+    st_memset(d_x, 0xFF, (size_t)(M * E * 2));                /* zero rows must be written */
+    std::vector<RadParam> ps = { PI("M", M), PI("n_embd", E), PI("n_vocab", V), PI("group", G),
+                                 PS("dtype", "bf16"), PI("vocab_offset", voff), PF("mult", mult) };
+    std::vector<RadTensor> ts = { T(d_tok, RAD_I32, { M }), T(d_cd, RAD_F8E4M3, { V, E }),
+        T(d_sc, RAD_E8M0, { V, E / G }), T(nullptr, RAD_F32, { 256 }), T(d_x, RAD_BF16, { M, E }) };
+    RadArgs a = make_args(ts, ps);
+    const int rc = r->launch(&a, nullptr);
+    st_stream_sync(nullptr);
+    std::vector<uint16_t> got((size_t)(M * E), 0);
+    dget_into(d_x, got);
+
+    int64_t wrong = 0, nz = 0;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t id = (int64_t)ids[(size_t)m] - voff;
+        for (int64_t i = 0; i < E; ++i) {
+            uint16_t want = 0;
+            if (id >= 0 && id < V)
+                want = rad_f32_to_bf16(rad_fp8e4m3_to_f32(codes[(size_t)(id * E + i)]) *
+                                       rad_e8m0_to_f32(sc[(size_t)((id * E + i) / G)]) * mult);
+            wrong += got[(size_t)(m * E + i)] != want;
+            nz += (want & 0x7FFF) != 0;
+        }
+    }
+    ts[3] = T(d_tab, RAD_F32, { 256 });
+    RadArgs at = make_args(ts, ps);
+    const int rt = r->launch(&at, nullptr);
+
+    /* The whole grid as deepseek41 issues it (no mult): row e holds all 256 codes under the scale
+     * 2^(e-127), e = 0..254, against the bf16 table a recipe's cast writes on the host, the code's
+     * f32 times the scale's, rounded once (rad_f32_to_bf16 is lq::f32_to_bf16's rounding). Its
+     * low rows give f32 subnormal products down to 2^-136, which the card must keep, not flush. A
+     * NaN code only has to come out NaN: its sign and payload through a multiply are the
+     * hardware's. */
+    const int64_t GV = 255;
+    std::vector<uint8_t> gcd((size_t)(GV * E)), gsc((size_t)(GV * E / G));
+    std::vector<int32_t> gid((size_t)GV);
+    for (int64_t i = 0; i < GV * E; ++i) gcd[(size_t)i] = (uint8_t)(i % E);
+    for (int64_t i = 0; i < GV * E / G; ++i) gsc[(size_t)i] = (uint8_t)(i / (E / G));
+    for (int64_t m = 0; m < GV; ++m) gid[(size_t)m] = (int32_t)m;
+    void* d_gx = dalloc((size_t)(GV * E * 2));
+    std::vector<RadParam> gps = { PI("M", GV), PI("n_embd", E), PI("n_vocab", GV), PI("group", G),
+                                  PS("dtype", "bf16") };
+    std::vector<RadTensor> gts = { T(dput(gid), RAD_I32, { GV }), T(dput(gcd), RAD_F8E4M3, { GV, E }),
+        T(dput(gsc), RAD_E8M0, { GV, E / G }), T(nullptr, RAD_F32, { 256 }), T(d_gx, RAD_BF16, { GV, E }) };
+    RadArgs ag = make_args(gts, gps);
+    const int rg = r->launch(&ag, nullptr);
+    st_stream_sync(nullptr);
+    std::vector<uint16_t> gg((size_t)(GV * E), 0);
+    dget_into(d_gx, gg);
+    int64_t gwrong = 0, sub = 0;
+    for (int64_t i = 0; i < GV * E; ++i) {
+        const float p = rad_fp8e4m3_to_f32(gcd[(size_t)i]) * rad_e8m0_to_f32(gsc[(size_t)(i / G)]);
+        const uint16_t want = rad_f32_to_bf16(p), g = gg[(size_t)i];
+        const bool nan = (want & 0x7FFF) > 0x7F80;
+        gwrong += nan ? (g & 0x7FFF) <= 0x7F80 : g != want;
+        sub += p != 0.0f && std::fabs(p) < 0x1p-126f;
+    }
+    ok(what, rc == RAD_OK && wrong == 0 && nz > M * E / 2 && rt == RAD_E_DTYPE && rg == RAD_OK &&
+                 gwrong == 0 && sub > 0,
+       fmt("rc=%d, %lld of %lld entries differ, %lld nonzero; with a table rc=%d; grid rc=%d, "
+           "%lld of %lld differ from the cast table, %lld subnormal products", rc,
+           (long long)wrong, (long long)(M * E), (long long)nz, rt, rg, (long long)gwrong,
+           (long long)(GV * E), (long long)sub));
 }
 
 /* ngram_ids' `ahead_ids`: the prompt following the step, hashed in the same launch. Step one runs
@@ -38243,6 +38465,7 @@ static void device_phase(const Plugin& pl) {
     ngram_ahead_case(pl);
     ngram_hint_case(pl);
     embed_lookup_q_case(pl);
+    embed_lookup_planes_fp8_case(pl);
     lora_case(pl);
 
     /* --- a weight read into the cache (prefetch): it runs, and takes any stored form --- */
@@ -40335,6 +40558,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("breeze_reference") || sel("vq_euclidean_f32") || sel("elu_f32") ||
         sel("gemm_f32_nt") || sel("layernorm_f32") || sel("gelu_f32") || sel("attn_dense_h64_f32"))
         au::breeze_reference_cases(pl);
+    if (sel("ds41_index_topk")) au::ds41_topk_cases(pl);
     if (sel("frame_store")) au::frame_store_cases(pl);
     /* DeepSeek-V4.1's E4M3 KV cache entries against its bf16 cache, bit for bit */
     {
@@ -41297,6 +41521,10 @@ static void device_phase(const Plugin& pl) {
             } else if (std::strstr(base, "twoshot")) {
                 ar_wide_pattern(pl, world == 8 ? devs8 : devs, n.c_str(), world);
                 if (world == 8) ar_wide_weighted(pl, devs8, n.c_str());
+                /* Its own four-rank case: the plain and the coded two-shot under a forced shard
+                 * table, on the row that has no host twin (a host twin's mailbox is the link). */
+                else if (world == 4 && !std::strstr(n.c_str(), "_host"))
+                    ar4_coded_w(pl, devs, n.c_str());
             } else {
                 ar_wide_rank(pl, devs, n.c_str(), world);
                 /* The one-shot through the same per-element oracle: both rows of the op agree

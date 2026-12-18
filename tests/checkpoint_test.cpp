@@ -5935,3 +5935,28 @@ TEST(a_seedvr2_checkpoint_is_folded_for_its_one_step) {
     CHECK_EQ(rc, RAD_E_UNSUPPORTED);
     CHECK(err.find("rotary frequencies differ") != std::string::npos);
 }
+
+TEST(rad_map_pad_allows_plain_bf16_tensors_inside_an_imported_checkpoint) {
+    Checkpoint ck;
+    REQUIRE_OK(open_ck(ck, { e4m3_codes("l.wq.weight", { 64, 96 }, 3),
+                             e8m0("l.wq.scale", { 2, 3 }, 1),
+                             bf16("vision.patch_embed.weight", { 3, 4 }, 2.0f) }, kDsConfig));
+    CHECK(ck.imports() == Checkpoint::Import::Fp8Mx);
+
+    Program prog;
+    RadNameMap m = map("vision.patch_embed_padded", RAD_MAP_PAD, { "vision.patch_embed.weight" }, {}, 1);
+    m.src_rows[0] = 6;
+    prog.name_map.push_back(m);
+
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "vision.patch_embed_padded", false, &w, &why), RAD_OK);
+    CHECK(w.padded);
+    CHECK_EQ(w.shape[0], (int64_t)3);
+    CHECK_EQ(w.shape[1], (int64_t)6);
+    std::vector<float> rows(3 * 6, -1.0f);
+    REQUIRE_EQ(ckpt_rows_f32(w, 0, 3, rows.data(), &why), RAD_OK);
+    CHECK_EQ(rows[0], 2.0f);
+    CHECK_EQ(rows[4], 0.0f);
+    CHECK_EQ(rows[5], 0.0f);
+}

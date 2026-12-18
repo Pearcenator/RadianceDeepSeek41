@@ -42,13 +42,14 @@ Words used below:
 | n-gram table in locked RAM | yes | +0.6 to +5% warm; +12 to +30% cold | not worth 1.5 to 4.5 min boots |
 | Hybrid-CED prefill band | yes | +1 to +5% against 0 to 8% spread | no win beyond noise |
 | Prefill stager off | yes | -1.76/+2.54/+3.35% against 4.89/2.26/0.89% spread | inconsistent; stays on |
-| Compact decoder prefill | no | output differs from token 0 in 7 of 10 cases | not exact; not shipped |
+| Compact decoder prefill | yes (after Dec 18 fix) | first version differed in 7 of 10 cases; fixed Dec 18 (`CED_COMPACT=1`, BAAB exact, +15.4% 64K prefill with `SPLIT_INDEX`) | graduated Dec 18 (default ON) |
 | History snapshot, first version (cut at the quantum) | no | tokens flipped, cold prefill +24 to +35% | replaced by an in-step save |
 | Draft tree | n/a | at most ~6% of first rejections rescuable | closed |
 | HeadStart (pre-draft during verify) | n/a | window about 1 of 3.1 ms | dropped |
 | Draft confidence (`--draft-confidence`) | no | 4 of 4 pairs differ; decode +2.6% in noise | not exact |
 | `draft-min-accept 1.6` | no | decode -14% | slower |
-| `draft-max-lanes` 4 | yes | still 9 to 11% below drafting off at c8/c16 | optional only |
+| `draft-max-lanes` 4 / 8 / 6 | yes | N=4 still 9 to 11% below no-draft; N=8 missed 1-user rule; **N=6 passed Dec 18 BAAB** (+0.03% 1-user, +3.9% c8, +10.9% c16 to 235.5 tok/s) | N=6 graduated Dec 18 on `TP4 / 256` & `TP4 / 192` |
+| 16-token suffix hybrid (`--draft-suffix on --draft-suffix-max 16`) | no (3 greedy cases shift) | BAAB: JSON 138.8 to 154.4 tok/s (`B1`), overall weighted decode -0.92% (`123.4` vs `124.6` tok/s); 17-row verify GEMM order flips 3 ties | opt-in only for JSON workloads |
 | `dspark-walk`, `draft-hybrid` | yes | inside the spread | no win |
 | `expert-pin-top 0.20` and `0.25` | yes | c16 -11.4% and -12.5% | slower |
 | Per-layer expert balancing (EPLB-lite) | no | tokens diverge at positions 7 to 15; decode -1.5% | not exact; opt-in only |
@@ -141,8 +142,8 @@ Against a mostly warm disk table the in-RAM table gains 3.4 to 3.6% (16K), 5.0 t
 
 These did not fail; they did not clear the bar, and a better test may flip them.
 
-- **Fused connection ops (`FUSE_CONN`).** Fuses the activation quantizer into the norm and all-reduce kernels. Four probe cases bit-identical, flag confirmed active, strict register-spill audit 0 B and 0 VGPR on every `_hq` row. Step mean 24.39 (off) to 23.71 ms (on), -0.68 ms / -2.77%, with the two off arms 0.32 ms apart and the two on arms 0.03 ms. The no-draft best step went 15.41 to 15.14 ms. BetterBench decode medians (off 114.3 and 111.3, on 110.6 and 111.5) do not separate the arms, within one pass's spread. Not a verified win: it still needs its exactness probe on the one-row config and a BetterBench A/A spread. A first pair of runs died on power-hold aborts and says nothing about the flag.
-- **`RADIANCE_DS41_ENGRAM_GATHER_AHEAD` (an optional switch, off by default).** A helper reads chunk k+1's Engram rows during chunk k and uses them only on an exact id and operand match, so output cannot change. Gain depends on how warm the table is: +8.3 to 8.4% at 16K, +3.4 to 4.6% at 32K, +3.2 to 3.5% at 64K with the on arms about 1.5 points more resident; against the warmer off arm +6.2/+0.3/+1.0%. A later gate pair on the 65536-interval preset read +16.3/+16.5/+8.9% with the step flat and the output identical. Untested with several requests at once, where a pass between two chunks of one prompt waits for the helper.
+- **Fused connection ops (`FUSE_CONN`) — graduated Dec 18, 2026 (default ON).** Fuses the activation quantizer into the norm and all-reduce kernels. On Dec 18 we also caught and fixed a single-rank FP32 addition-order and BF16 rounding mismatch in `post_collapse_norm_hq_run` (masked by power-of-two denominators in `r4d_selftest`) so TP1, TP2 and TP3 are byte-identical alongside TP4. Passed Gate 1 BAAB on TP4 / 256 and full 17-case TP2 exactness (`0.000000` worst logprob difference).
+- **`RADIANCE_DS41_ENGRAM_GATHER_AHEAD` — graduated Dec 18, 2026 (default ON).** A helper reads chunk k+1's Engram rows during chunk k and uses them only on an exact id and operand match, so output cannot change. Together with `FUSE_CONN` in Gate 1 BAAB from a `0.0%` dropped n-gram table on the shipping TP4 / 256 preset, cold BetterBench prefill rose `+14.8% / +13.4% / +6.4%` (`3,758 / 4,294 / 4,084` to `4,313 / 4,868 / 4,346 tok/s`) and decode step time fell `1.35%` (`22.75` to `22.44 ms`) with all 6 exactness pairs identical.
 - **Producer fusion** into the kernels that consume them (estimated 0.3 to 1.7 ms), and **prefetching while a kernel waits** (estimated 0 to 0.5 ms), are the levers the megakernel study left open.
 - **Skipping the drafter itself while `draft-max-lanes` gates it**, and a **16-sample repeat of the stager at 11.8K and 23.5K tokens**, are the cheapest unresolved tests above.
 

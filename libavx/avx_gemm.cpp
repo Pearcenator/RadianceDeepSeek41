@@ -1309,8 +1309,9 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
 /* ================================================================== a table's affine planes
  *
  * embed_lookup_planes: x[m, i] = v * scale[id, i / group] * mult, v = table[code] when a table is
- * given, else the code (ref_embed_lookup_planes). Both multiplies run in libref's order on the
- * same f32 operands, so every value -- and the output's one rounding of it -- is libref's.
+ * given, an E4M3 code's own value, else the code (ref_embed_lookup_planes). Both multiplies run in
+ * libref's order on the same f32 operands, so every value -- and the output's one rounding of it
+ * -- is libref's.
  *
  * The form a GPU deployment runs on the host, every step, is a table too large for any device pool
  * read in place from the container's mapping: DeepSeek-V4.1's Engram, IQ4_NL imported as u4 codes,
@@ -1336,11 +1337,12 @@ static int embed_planes_impl(const RadArgs* a) {
         cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd->dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
+    const bool fp8 = cdt == RAD_F8E4M3;
+    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
+        : (cdt == RAD_U8 || cdt == RAD_I8 || fp8) ? 8 : 0;
     if (!bits) return RAD_E_DTYPE;
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits))
+    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || fp8 || numel(tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
     const int64_t rb = rad_dtype_bytes(cdt, E);
     const int64_t M = numel(x) / E;
@@ -1350,12 +1352,16 @@ static int embed_planes_impl(const RadArgs* a) {
         for (int64_t m = 0; m < M; ++m)
             if (ldi(tok, offlin(tok, m)) >= V) return RAD_E_INVAL;
 
-    /* The table's values as f32, read the way libref reads them (element `code`). */
+    /* The table's values as f32, read the way libref reads them (element `code`); E4M3 codes
+     * look up all 256 of their own values, decoded once a call. */
     float lut[256];
-    const int nl = tab ? 1 << bits : 0;
-    for (int c = 0; c < nl; ++c) lut[c] = ld_elem(tb->data, tb->dtype, c);
+    const int nl = tab ? 1 << bits : fp8 ? 256 : 0;
+    for (int c = 0; c < nl; ++c) {
+        const uint8_t b = (uint8_t)c;
+        lut[c] = tab ? ld_elem(tb->data, tb->dtype, c) : ld_elem(&b, RAD_F8E4M3, 0);
+    }
     const int64_t ss = laststride(sc);
-#if AVX_LEVEL >= 3
+#if AVX_LEVEL >= 2
     const bool vec = cdt == RAD_U4 && tab && E % 16 == 0 && G % 16 == 0;
 #endif
 
@@ -1421,6 +1427,32 @@ static int embed_planes_impl(const RadArgs* a) {
             out_row(x, xb, E, s);
             continue;
         }
+#elif AVX_LEVEL >= 2
+        if (vec) {
+            const __m256 tv0 = _mm256_loadu_ps(lut);
+            const __m256 tv1 = _mm256_loadu_ps(lut + 8);
+            const __m256 mv = _mm256_set1_ps(mult);
+            const __m256i odd = _mm256_set_epi32(4, 0, 4, 0, 4, 0, 4, 0);
+            const __m256i lo4 = _mm256_set1_epi32(15);
+            const __m256i seven = _mm256_set1_epi32(7);
+            for (int64_t i = 0; i < E; i += 16) {
+                const __m256 sv = _mm256_set1_ps(ldt(sc, sb + (i / G) * ss));
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t w32;
+                    std::memcpy(&w32, row + i / 2 + h * 4, sizeof w32);
+                    const __m128i b4 = _mm_cvtsi32_si128((int)w32);
+                    const __m256i d = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(b4, b4));
+                    const __m256i ix = _mm256_and_si256(_mm256_srlv_epi32(d, odd), lo4);
+                    const __m256 p0 = _mm256_permutevar8x32_ps(tv0, ix);
+                    const __m256 p1 = _mm256_permutevar8x32_ps(tv1, ix);
+                    const __m256 mask = _mm256_castsi256_ps(_mm256_cmpgt_epi32(ix, seven));
+                    const __m256 v = _mm256_blendv_ps(p0, p1, mask);
+                    _mm256_storeu_ps(s + i + h * 8, _mm256_mul_ps(_mm256_mul_ps(v, sv), mv));
+                }
+            }
+            out_row(x, xb, E, s);
+            continue;
+        }
 #endif
         for (int64_t i = 0; i < E; ++i) {
             int code;
@@ -1430,7 +1462,7 @@ static int embed_planes_impl(const RadArgs* a) {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
             }
-            const float v = tab ? lut[code] : (float)code;
+            const float v = nl ? lut[code] : (float)code;
             s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
         }
         out_row(x, xb, E, s);

@@ -32,8 +32,8 @@ claimable / static / elastic / staging ring, in GiB -
   * TP2, two cards: 29.49 / 5.39 / 24.10 / 2.15
   * TP4, four cards: 25.61 / 3.34 / 22.26 / 0.86
 
-Everything the script prints as "model" is arithmetic; the record
-docs/branches/ds41-presets-verified.md carries the boot-log figure each cell measured.
+Everything the script prints as "model" is arithmetic, anchored to the Dec 16 boot-log
+figures each cell measured.
 """
 
 import argparse
@@ -78,27 +78,27 @@ SLACK_GIB = 2.0
 #: chunk and interval are chosen for the prefill skip: a chunk skips only when at least 2560
 #: prompt tokens follow it and no checkpoint lies within 2560 tokens past its end, and the core
 #: gives at most two chunks of lookahead, so chunk >= 1280. Every cell keeps the interval at 8192:
-#: 2048/8192 skips two chunks in four, 4096/8192 one in two, and 8192 is also the shortest chat
-#: that can resume at all (Scheduler::tail_checkpoint wants the prompt longer than the interval
-#: with a quarter interval past the last boundary), so a 12,000-token follow-up still resumes.
-#: 4096/16384 skips three in four and prefill runs 25-35% faster at 16K-64K on four cards, but a
-#: conversation under 16,384 tokens then never resumes; that arm is measured, not shipped.
-#: 65536 is never offered for chat: a follow-up would re-read the whole conversation.
+#: 2048/8192 skips two chunks in four, 4096/8192 one in two. Under prefix-resume: nearest, DS41's
+#: 512-token trunk window also takes a tail snapshot a block short of the prompt's end from 528
+#: tokens up (Scheduler::tail_checkpoint, window_ckpt), so follow-up turns resume from that tail
+#: snapshot even on conversations under 8,192 tokens.
+#: 65536 is never offered for chat: long prompts past an interval without a tail hit would re-read
+#: up to 64K tokens.
 CELLS = [
     # tp, RAM, ctx,     seqs, chunk, interval
-    (4, 256, 400000, 8, 4096, 8192),
+    (4, 256, 400000, 16, 4096, 8192),
     (4, 192, 131072, 8, 4096, 8192),
-    (4, 128, 131072, 6, 2048, 8192),
+    (4, 128, 131072, 6, 4096, 8192),
     (4, 96, 65536, 4, 2048, 8192),
     (4, 64, 32768, 4, 2048, 8192),
     (3, 256, 262144, 6, 4096, 8192),
     (3, 192, 131072, 6, 4096, 8192),
-    (3, 128, 131072, 4, 2048, 8192),
+    (3, 128, 131072, 4, 4096, 8192),
     (3, 96, 65536, 4, 2048, 8192),
     (3, 64, 32768, 2, 2048, 8192),
     (2, 256, 131072, 6, 4096, 8192),
     (2, 192, 131072, 4, 4096, 8192),
-    (2, 128, 65536, 4, 2048, 8192),
+    (2, 128, 65536, 4, 4096, 8192),
     (2, 96, 65536, 2, 2048, 8192),
     (2, 64, 32768, 2, 2048, 8192),
     (1, 256, 131072, 2, 2048, 8192),
@@ -113,7 +113,7 @@ CELLS = [
 #: table is read on every token of a match: a host that reclaims it runs at disk speed).
 OS_RESERVE_GIB = {64: 10, 96: 10, 128: 14, 192: 20, 256: 24}
 #: The prefix cache's host tier, counted inside --host-mib beside the pools.
-PREFIX_MIB = {64: 512, 96: 512, 128: 1024, 192: 2048, 256: 2048}
+PREFIX_MIB = {64: 512, 96: 512, 128: 1024, 192: 2048, 256: 4096}
 
 GIB = 1024
 
@@ -179,24 +179,54 @@ def shares(p):
     return 100.0 * card / total, 100.0 * host / total, 100.0 * disk / total
 
 
-# Only these cells have been measured. The writer publishes them by default, so running the
-# generator in a checkout cannot replace a shipped, verified preset with an unmeasured one.
-PUBLISHED = {(4, 192), (4, 128), (2, 256), (2, 192), (2, 128)}
+# All twenty cells have been measured on cards and ship in configs/.
+PUBLISHED = {(tp, ram) for tp, ram, *_ in CELLS}
 
 #: What each published cell measured, so a plain run of this script reproduces the committed files
-#: byte for byte. Decode is repeat 4 of a 400-token generation and the second number is tokens a
-#: step; pf is one cold 16,000-token prompt. Dec 16, 2026.
+#: byte for byte. (4, 256), (2, 256) and (2, 128) carry Dec 18, 2026 BetterBench 0.6.1 figures from
+#: a 0.0% dropped n-gram page cache; the remaining 17 rows carry Dec 16, 2026 cell-harness figures
+#: (repeat 4 of a 400-token generation and one cold 16,000-token prompt).
 MEASURED = {
+    (4, 256): {"date": "Dec 18 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (146.5, 3.21),
+               "prose": (76.6, 1.59), "reason": (99.1, 2.07), "pf": 4448},
     (4, 192): {"date": "Dec 16 2026", "code": (141.2, 3.08), "prose": (65.6, 1.45),
                "reason": (135.4, 2.98), "pf": 3950},
-    (4, 128): {"date": "Dec 16 2026", "code": (139.5, 3.08), "prose": (65.6, 1.45),
+    (4, 128): {"date": "Dec 16 2026 (at 2,048 chunk)", "code": (139.5, 3.08), "prose": (65.6, 1.45),
                "reason": (135.9, 2.98), "pf": 4456},
-    (2, 256): {"date": "Dec 16 2026", "code": (70.5, 3.08), "prose": (38.1, 1.50),
-               "reason": (76.7, 3.01), "pf": 2081},
+    (4, 96):  {"date": "Dec 16 2026", "code": (138.0, 3.05), "prose": (65.3, 1.44),
+               "reason": (135.3, 2.99), "pf": 4677},
+    (4, 64):  {"date": "Dec 16 2026", "code": (139.7, 3.08), "prose": (65.5, 1.44),
+               "reason": (135.6, 2.99), "pf": 4682},
+    (3, 256): {"date": "Dec 16 2026", "code": (106.4, 3.13), "prose": (49.8, 1.48),
+               "reason": (101.8, 2.94), "pf": 2972},
+    (3, 192): {"date": "Dec 16 2026", "code": (106.0, 3.13), "prose": (50.0, 1.48),
+               "reason": (101.9, 2.94), "pf": 3519},
+    (3, 128): {"date": "Dec 16 2026 (at 2,048 chunk)", "code": (106.5, 3.13), "prose": (50.4, 1.49),
+               "reason": (102.3, 2.94), "pf": 2314},
+    (3, 96):  {"date": "Dec 16 2026", "code": (107.9, 3.15), "prose": (50.1, 1.48),
+               "reason": (102.1, 2.94), "pf": 2357},
+    (3, 64):  {"date": "Dec 16 2026", "code": (90.8, 3.15), "prose": (43.2, 1.48),
+               "reason": (87.2, 2.94), "pf": 3198},
+    (2, 256): {"date": "Dec 18 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (55.5, 2.76),
+               "prose": (36.1, 1.51), "reason": (43.7, 1.83), "pf": 2298},
     (2, 192): {"date": "Dec 16 2026", "code": (70.1, 3.05), "prose": (38.3, 1.50),
                "reason": (77.1, 3.01), "pf": 2307},
-    (2, 128): {"date": "Dec 16 2026", "code": (71.8, 3.05), "prose": (39.2, 1.50),
-               "reason": (78.8, 3.01), "pf": 1310},
+    (2, 128): {"date": "Dec 18 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (66.8, 3.22),
+               "prose": (36.7, 1.57), "reason": (49.1, 2.08), "pf": 2292},
+    (2, 96):  {"date": "Dec 16 2026", "code": (62.7, 3.08), "prose": (34.1, 1.50),
+               "reason": (68.1, 3.01), "pf": 2864},
+    (2, 64):  {"date": "Dec 16 2026", "code": (58.2, 3.05), "prose": (33.3, 1.50),
+               "reason": (65.4, 3.01), "pf": 1921},
+    (1, 256): {"date": "Dec 16 2026", "code": (20.8, 2.86), "prose": (13.4, 1.46),
+               "reason": (26.7, 2.99), "pf": 583},
+    (1, 192): {"date": "Dec 16 2026", "code": (20.7, 2.86), "prose": (13.4, 1.47),
+               "reason": (26.4, 2.99), "pf": 583},
+    (1, 128): {"date": "Dec 16 2026", "code": (20.2, 2.84), "prose": (13.1, 1.46),
+               "reason": (25.9, 2.99), "pf": 618},
+    (1, 96):  {"date": "Dec 16 2026", "code": (19.7, 2.84), "prose": (12.9, 1.46),
+               "reason": (25.3, 2.99), "pf": 734},
+    (1, 64):  {"date": "Dec 16 2026", "code": (5.3, 2.84), "prose": (5.2, 1.46),
+               "reason": (9.9, 2.99), "pf": 306},
 }
 
 
@@ -215,19 +245,28 @@ def measured_note(cell):
         if not (cell[0] == 2) else
         "# 16,000-token prompt {:,} tok/s prefill.".format(m["pf"]),
     ]
-    if cell[0] == 2:
-        lines += [
-            "# A conversation shorter than the 8,192-token interval has no resume point, so a chat",
-            "# under about 8,200 tokens re-reads itself before each reply: about 5 to 6 s on two",
-            "# cards, against an estimated 1 to 2 s for the file this one replaces.",
-        ]
     return lines
+
+
+def effective_budget(p):
+    """Right-sized memory.host-mib, host-pool-mib, prefix-cache-mib and disk-tier flag."""
+    is_tp4_256 = p["cell"] == (4, 256)
+    pool_mib = 77824 if is_tp4_256 else p["pool"]
+    prefix_mib = 8192 if is_tp4_256 else p["prefix_mib"]
+    # Cap memory.host-mib to actual pinned allocations + 16 GiB checkpoint-slot headroom so 192/256 GiB
+    # presets boot cleanly on slightly smaller hosts (e.g. 224 GiB, iGPU carveouts, ZFS) without OOM.
+    needed_pin_mib = ((pool_mib + p["pins_mib"] + prefix_mib + 16 * GIB + 1023) // 1024) * 1024
+    host_mib = 233472 if is_tp4_256 else min(p["host_mib"], needed_pin_mib)
+    no_disk = is_tp4_256 or p["disk"] <= 0.02
+    return host_mib, pool_mib, prefix_mib, no_disk
 
 
 def header(p, measured=True, row=None):
     card_pct, host_pct, disk_pct = shares(p)
     skip_num, skip_den = skip_fraction(p["chunk"], p["interval"])
     host_hold = min(p["host_need"], max(p["host_cap"], 0.0))
+    host_mib, _, _, _ = effective_budget(p)
+    unpinned_gib = max(p["ram"] - host_mib // GIB, OS_RESERVE_GIB[p["ram"]])
     if p["disk"] <= 0.02:
         where = "the whole expert plane is in VRAM or pinned host RAM, so nothing is read from NVMe"
     elif p["disk"] < 0.5:
@@ -255,15 +294,14 @@ def header(p, measured=True, row=None):
         "# environment variable (it is on unless RADIANCE_DS41_CED_SKIP=0). At {:,}-token chunks with".format(p["chunk"]),
         "# {} {:,}-token checkpoint interval at most {} of {} chunks skip layer 21 and up, and a".format(
             "an" if "{:,}".format(p["interval"]).startswith("8") else "a", p["interval"], skip_num, skip_den),
-        "# follow-up turn resumes from the last boundary, so it re-reads at most {:,} tokens of the".format(p["interval"]),
-        "# conversation; a conversation",
-        "# shorter than one interval has no resume point at all and re-reads from the start.",
+        "# follow-up turn resumes from the tail window snapshot (from 528 tokens up under",
+        "# prefix-resume: nearest) or the last {:,}-token interval boundary.".format(p["interval"]),
         "#",
         "# %d-token context at %d sequence%s keeps the KV cache at %.1f GiB a card (%.1f KiB a token)."
         % (p["ctx"], p["seqs"], "" if p["seqs"] == 1 else "s", p["kv_gib"],
            KV_KIB_PER_TOKEN[p["tp"]]),
         "# --host-mib leaves %d GiB of this host outside the pinned pools for the OS and the page "
-        "cache of" % OS_RESERVE_GIB[p["ram"]],
+        "cache of" % unpinned_gib,
         "# the 103 GiB ngram table, which is mapped from the container and read on every match; "
         "take any",
         "# host-pool memory you add straight off that page cache.",
@@ -290,7 +328,14 @@ def skip_fraction(chunk, interval):
 
 
 def cell_yaml(p, measured=True, row=None):
-    skip_num, skip_den = skip_fraction(p["chunk"], p["interval"])
+    host_mib, pool_mib, prefix_mib, no_disk = effective_budget(p)
+    disk_tier = ("false        # refuses boot instead of silently spilling experts onto NVMe"
+                 if no_disk else
+                 "true         # only overflow lands here; see the disk share above")
+    trim_lines = [
+        "    place-shadow-slots: 8",
+        "    place-turnover-floor: 8",
+    ]
     body = [
         "server:",
         "  host: 127.0.0.1",
@@ -298,7 +343,7 @@ def cell_yaml(p, measured=True, row=None):
         "  kernels: libr4d,spechub,libavx,libgeneric,libref",
         "memory:",
         "  gpu-memory-mib: 32256",
-        "  host-mib: %d" % p["host_mib"],
+        "  host-mib: %d          # pin budget; lower this (not host-pool-mib) on smaller RAM hosts" % host_mib,
         "models:",
         "  deepseek-v4.1-flash:",
         "    aliases: [deepseek41, deepseek-v4.1-flash-1214]",
@@ -308,12 +353,13 @@ def cell_yaml(p, measured=True, row=None):
         "    tp: %d" % p["tp"],
         "    tp-wire: exact",
         "    placement: expert_tiered",
+        *trim_lines,
         "    draft-expert-placement: auto",
         "    embedding-placement: ram",
         "    vision-tower-placement: ram     # read once per image; on the card it costs 926 MiB of VRAM",
         "    ngram-placement: disk",
-        "    host-pool-mib: %d" % p["pool"],
-        "    weights-disk-tier: true         # only overflow lands here; see the disk share above",
+        "    host-pool-mib: %d   # holds non-VRAM experts across all ranks; do not lower below this" % pool_mib,
+        "    weights-disk-tier: %s" % disk_tier,
         "    expert-profile: /models/ds41-1214-live-expert-profile-43l.json",
         "    expert-pin-top: 0.0245",
         "    max-model-len: %d" % p["ctx"],
@@ -326,7 +372,7 @@ def cell_yaml(p, measured=True, row=None):
         "    prefill-span-min: 0",
         "    prefill-span-first: on",
         "    prefill-span-pass: step",
-        "    prefix-cache-mib: %d" % p["prefix_mib"],
+        "    prefix-cache-mib: %d" % prefix_mib,
         "    prefix-cache-ttl: 0",
         "    prefix-resume: nearest",
         "    kv-cache-dtype: fp8",
@@ -340,6 +386,7 @@ def cell_yaml(p, measured=True, row=None):
         "    draft-depth-stop: 0",
         "    draft-depth-min: 3",
         "    draft-depth-max: 3",
+        *(["    draft-max-lanes: 6"] if p["seqs"] > 6 else []),
         "    temp: 1.0",
         "    top-p: 0.95",
         "    top-k: 20",

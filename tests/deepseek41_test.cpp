@@ -403,6 +403,117 @@ TEST(ds41_sizing_declares_name_the_real_graph_at_a_deep_context) {
     }
 }
 
+/* With 65537 compressed positions the real score plane holds 1023 rows. A
+ * smaller step fits in one run, but must still declare the full op list. */
+TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
+    struct Env {
+        const char* key = "RADIANCE_DS41_SPLIT_INDEX";
+        bool existed = std::getenv(key) != nullptr;
+        std::string old = existed ? std::getenv(key) : "";
+        ~Env() { if (existed) setenv(key, old.c_str(), 1); else unsetenv(key); }
+    } env;
+    for (int world : { 4, 6 }) for (int rank = 0; rank < world; ++rank) {
+        Ds41Meta dm(1);
+        dm.meta.n_expert = 24;
+        for (size_t i = 0; i < dm.k.size(); ++i) {
+            if (dm.k[i] == "deepseek41.attention.output_group_count") dm.vp[i] = "4";
+            if (dm.k[i] == "deepseek41.expert_count") dm.vp[i] = "24";
+            if (dm.k[i] == "deepseek41.attention.indexer.top_k") dm.vp[i] = "512";
+        }
+        RadBuildCtx c = ds41_ctx(RAD_F8E4M3, rank, world);
+        c.max_tok = 8192;
+        c.max_ctx = 262144;
+        RadBuilder off_b;
+        off_b.kv_block = 1;
+        ds41_encs(off_b);
+        setenv(env.key, "0", 1);
+        REQUIRE_EQ(deepseek41::declare(&off_b, &dm.meta, &c), RAD_OK);
+        CHECK(!deepseek41::models[rank]->sel_part);
+        CHECK(!deepseek41::models[rank]->layers[1].i_join);
+
+        RadBuilder b;
+        b.kv_block = 1;
+        ds41_encs(b);
+        unsetenv(env.key);
+        REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &c), RAD_OK);
+        const auto& m = *deepseek41::models[rank];
+        const auto& L = m.layers[1];
+        REQUIRE(L.i_join && m.sel_part);
+        REQUIRE_EQ(m.irows, 256);
+        RadBuildCtx probe = c;
+        probe.max_tok = 256;
+        probe.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 1;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 256), 0);
+        for (int t : { 1024, 2048, 2049, 4096, 8192 }) {
+            auto k = kit(b, {}, { t }, 0);
+            const auto steps = run_passes(b, deepseek41::step, { k.get() }, rank, world);
+            REQUIRE(steps_ok(steps));
+            const int passes = t == 8192 ? 2 : t == 2048 || t == 4096 ? 1 : 0;
+            const int part = passes ? t / (4 * passes) : 0;
+            int joins = 0, scores = 0, selected = 0;
+            for (const auto& issue : steps[0]->issues) {
+                if (issue.op == L.i_join) {
+                    CHECK_EQ(issue.n, part * 512);
+                    CHECK_EQ(issue.opd[1].offset, joins * part * 4 * 512);
+                    CHECK_EQ(issue.opd[1].rows, world * part);
+                    if (rank < 4) CHECK_EQ(selected, (joins + 1) * part);
+                    ++joins;
+                }
+                if (passes && rank < 4 && issue.op == L.i_topk) {
+                    CHECK_EQ(issue.opd.back().handle, m.sel_part);
+                    CHECK_EQ(issue.opd.back().offset, (selected % part) * 512);
+                    selected += (int)issue.n;
+                }
+                if (std::find(L.i_runs.begin(), L.i_runs.end(), issue.op) != L.i_runs.end()) {
+                    if (passes) {
+                        const int p = (joins * 4 + rank) * (part / 256) + scores % (part / 256);
+                        REQUIRE(p < (int)L.i_runs.size());
+                        CHECK_EQ(issue.op, L.i_runs[(size_t)p]);
+                    }
+                    ++scores;
+                }
+            }
+            CHECK_EQ(joins, passes);
+            CHECK_EQ(scores, rank >= 4 ? 0 : passes ? t / 1024 : (t + 255) / 256);
+        }
+    }
+}
+
+TEST(ds41_score_plane_follows_the_arena_level_up_to_one_run) {
+    Ds41Meta dm(2);
+    RadBuildCtx c = ds41_ctx(RAD_F8E4M3, 0, 1);
+    c.max_tok = 4096;
+    c.max_ctx = 131072;
+    RadBuilder full;
+    full.kv_block = 2;
+    ds41_encs(full);
+    REQUIRE_EQ(deepseek41::declare(&full, &dm.meta, &c), RAD_OK);
+    const auto* real = deepseek41::models[0].get();
+    REQUIRE(real && real->iparts > 1 && real->irows > 256);
+    const RecBuf* plane = find_b(full, "index_score");
+    REQUIRE(plane);
+    CHECK_EQ(plane->d.shape[0], real->irows);
+    for (int64_t rows : { 256, 1024 }) {
+        RadBuildCtx q = c;
+        q.max_tok = rows;
+        q.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 2;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &q), RAD_OK);
+        CHECK_EQ(ops_differing(full, small, rows), 0);
+        const RecBuf* score = find_b(small, "index_score");
+        REQUIRE(score);
+        CHECK_EQ(score->d.shape[0], std::min(rows, real->irows));
+        CHECK_EQ(score->d.shape[1], plane->d.shape[1]);
+        CHECK(deepseek41::models[0].get() == real);
+    }
+}
+
 /* With the DSpark drafter on, sizing declares are taken too. The query pass's planes (block rows a
  * drafting sequence, Q of them) keep the real height at every level the core asks for (none is
  * below max_seqs * (1 + depth) rows, so none is below Q); the context pass's planes follow the
@@ -866,7 +977,9 @@ struct SpeedEnv {
         for (const char* n : { "RADIANCE_DS41_CHAIN", "RADIANCE_DS41_STEP_TRIM",
                                "RADIANCE_DS41_AR_PCN4", "RADIANCE_DS41_DEDUP_Q",
                                "RADIANCE_DS41_QKV_MULTI", "RADIANCE_DS41_COUPLE_QTEMP",
-                               "RADIANCE_DS41_DSPARK_CAND" }) {
+                               "RADIANCE_DS41_DSPARK_CAND", "RADIANCE_DS41_FUSE_CONN",
+                               "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "RADIANCE_DS41_SPLIT_INDEX",
+                               "RADIANCE_DS41_CED_COMPACT" }) {
             const char* v = std::getenv(n);
             saved.push_back({ n, v ? v : "", v != nullptr });
             unsetenv(n);
@@ -883,7 +996,8 @@ struct SpeedEnv {
 
 struct SpeedDecl {
     int rc = RAD_OK;
-    bool ar_pcn4 = false, dedup_q = false, qkv_multi = false;
+    bool ar_pcn4 = false, dedup_q = false, qkv_multi = false, fuse_conn = false, gather_ahead = false;
+    bool split_index = false, ced_compact = false;
     int trim = -1, dsp_cand = -1, dsp_dcand = -1;
     double couple_qtemp = 0.0, op_qtemp = 0.0;
     bool has_couple = false;
@@ -909,6 +1023,10 @@ SpeedDecl declare_speed(int rank, int world) {
     r.ar_pcn4 = m.ar_pcn4;
     r.dedup_q = m.dedup_q;
     r.qkv_multi = m.qkv_multi;
+    r.fuse_conn = m.fuse_conn;
+    r.gather_ahead = m.gather_ahead;
+    r.split_index = m.split_index;
+    r.ced_compact = deepseek41::ced_compact_enabled();
     r.trim = m.trim;
     r.dsp_cand = m.dsp_cand;
     r.dsp_dcand = (int)m.dsp.cand;
@@ -947,6 +1065,10 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(r.ar_pcn4);
             CHECK(r.dedup_q);
             CHECK(r.qkv_multi);
+            CHECK(r.fuse_conn);
+            CHECK(r.gather_ahead);
+            CHECK(r.split_index);
+            CHECK(r.ced_compact);
             CHECK_EQ(r.trim, 7);
             CHECK_EQ(r.dsp_cand, 32);
             CHECK_EQ(r.dsp_dcand, 32);
@@ -961,6 +1083,10 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             CHECK(note_has(r, "qkv_multi on"));
             CHECK(note_has(r, "couple_qtemp 0.95"));
             CHECK(note_has(r, "dspark_cand 32"));
+            CHECK(note_has(r, "fuse_conn on"));
+            CHECK(note_has(r, "gather_ahead on"));
+            CHECK(note_has(r, "split_index on"));
+            CHECK(note_has(r, "ced_compact on"));
         }
         {
             SpeedEnv env;
@@ -973,12 +1099,20 @@ TEST(ds41_tested_speed_settings_are_defaults_at_tp1_tp2_tp4) {
             env.set("RADIANCE_DS41_QKV_MULTI", "1");
             env.set("RADIANCE_DS41_COUPLE_QTEMP", "0.95");
             env.set("RADIANCE_DS41_DSPARK_CAND", "32");
+            env.set("RADIANCE_DS41_FUSE_CONN", "1");
+            env.set("RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "1");
+            env.set("RADIANCE_DS41_SPLIT_INDEX", "1");
+            env.set("RADIANCE_DS41_CED_COMPACT", "1");
             const SpeedDecl r = declare_speed(0, world);
             REQUIRE_EQ(r.rc, RAD_OK);
             CHECK_EQ(r.graph, base.graph);
             CHECK_EQ(r.ar_pcn4, base.ar_pcn4);
             CHECK_EQ(r.dedup_q, base.dedup_q);
             CHECK_EQ(r.qkv_multi, base.qkv_multi);
+            CHECK_EQ(r.fuse_conn, base.fuse_conn);
+            CHECK_EQ(r.gather_ahead, base.gather_ahead);
+            CHECK_EQ(r.split_index, base.split_index);
+            CHECK_EQ(r.ced_compact, base.ced_compact);
             CHECK_EQ(r.trim, base.trim);
             CHECK_EQ(r.dsp_cand, base.dsp_cand);
             CHECK_EQ(r.dsp_dcand, base.dsp_dcand);
@@ -1019,6 +1153,10 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         { "RADIANCE_DS41_STEP_TRIM", "0", "step_trim 0" },
         { "RADIANCE_DS41_COUPLE_QTEMP", "0.6", "couple_qtemp 0.6" },
         { "RADIANCE_DS41_DSPARK_CAND", "16", "dspark_cand 16" },
+        { "RADIANCE_DS41_FUSE_CONN", "0", "fuse_conn off" },
+        { "RADIANCE_DS41_ENGRAM_GATHER_AHEAD", "0", "gather_ahead off" },
+        { "RADIANCE_DS41_SPLIT_INDEX", "0", "split_index off" },
+        { "RADIANCE_DS41_CED_COMPACT", "0", "ced_compact off" },
     };
     {
         SpeedEnv env;
@@ -1038,6 +1176,10 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             CHECK_EQ(r.ar_pcn4, !is("RADIANCE_DS41_AR_PCN4"));
             CHECK_EQ(r.dedup_q, !is("RADIANCE_DS41_DEDUP_Q"));
             CHECK_EQ(r.qkv_multi, !is("RADIANCE_DS41_QKV_MULTI"));
+            CHECK_EQ(r.fuse_conn, !is("RADIANCE_DS41_FUSE_CONN"));
+            CHECK_EQ(r.gather_ahead, !is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD"));
+            CHECK_EQ(r.split_index, !is("RADIANCE_DS41_SPLIT_INDEX"));
+            CHECK_EQ(r.ced_compact, !is("RADIANCE_DS41_CED_COMPACT"));
             CHECK_EQ(r.trim, is("RADIANCE_DS41_STEP_TRIM") ? 0 : 7);
             CHECK_EQ(r.dsp_cand, is("RADIANCE_DS41_DSPARK_CAND") ? 16 : 32);
             CHECK_EQ(r.dsp_dcand, r.dsp_cand);
@@ -1047,11 +1189,27 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
             CHECK(std::fabs(r.op_qtemp - qtemp) < 1e-12);
             CHECK_EQ(notes_matching(r, "DS41 speed settings:"), 1);
             CHECK(note_has(r, o.note));
-            /* The declare graph changes except for settings that only reorder or pick step
-             * launches (DEDUP_Q everywhere, AR_PCN4 below four ranks). */
-            if (is("RADIANCE_DS41_DEDUP_Q")) CHECK_EQ(r.graph, base.graph);
+            /* The declare graph changes except for settings that only reorder, schedule or pick
+             * step launches (DEDUP_Q, ENGRAM_GATHER_AHEAD, AR_PCN4 below four ranks, FUSE_CONN on
+             * bf16 weights). */
+            if (is("RADIANCE_DS41_DEDUP_Q") || is("RADIANCE_DS41_FUSE_CONN") ||
+                is("RADIANCE_DS41_ENGRAM_GATHER_AHEAD") || is("RADIANCE_DS41_SPLIT_INDEX") ||
+                is("RADIANCE_DS41_CED_COMPACT"))
+                CHECK_EQ(r.graph, base.graph);
             else if (is("RADIANCE_DS41_AR_PCN4") && world != 4) CHECK_EQ(r.graph, base.graph);
             else CHECK(r.graph != base.graph);
+        }
+        if (is("RADIANCE_DS41_FUSE_CONN")) {
+            /* On bf16 weights FUSE_CONN=0 changes the issued step ops (col+norm vs pcn). */
+            SpeedEnv env;
+            StepRun on(0, 4, 256, true);
+            REQUIRE_EQ(on.rc, RAD_OK);
+            CHECK(steps_ok(on.steps));
+            env.set(o.env, o.val);
+            StepRun off(0, 4, 256, true);
+            REQUIRE_EQ(off.rc, RAD_OK);
+            CHECK(steps_ok(off.steps));
+            CHECK(on.hash() != off.hash());
         }
         if (is("RADIANCE_DS41_DEDUP_Q")) {
             /* Decode takes the qkv_multi launch while QKV_MULTI is on, so exercise the
@@ -1078,6 +1236,8 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         CHECK(!r.ar_pcn4);
         CHECK(!r.dedup_q);
         CHECK(!r.qkv_multi);
+        CHECK(!r.fuse_conn);
+        CHECK(!r.gather_ahead);
         CHECK_EQ(r.trim, 0);
         CHECK_EQ(r.dsp_cand, 16);
         CHECK_EQ(r.dsp_dcand, 16);
@@ -1090,6 +1250,8 @@ TEST(ds41_each_speed_setting_has_a_working_off_switch) {
         CHECK(note_has(r, "qkv_multi off"));
         CHECK(note_has(r, "couple_qtemp 0.6"));
         CHECK(note_has(r, "dspark_cand 16"));
+        CHECK(note_has(r, "fuse_conn off"));
+        CHECK(note_has(r, "gather_ahead off"));
     }
     {
         SpeedEnv env;
@@ -1759,4 +1921,188 @@ TEST(ds41_iq8r_head_declares_and_issues_at_most_64_rows_a_launch) {
         CHECK_EQ(h->trunk[2].rows_out, rows);
     }
     (void)S;
+}
+
+/* ==================================================================== compact prefill */
+TEST(ds41_ced_compact_range_and_margin_cover_every_need_position) {
+    Ds41Meta dm(2, false, false, 4);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_tok = 4096;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &build), RAD_OK);
+    const deepseek41::Model* m = deepseek41::models[0].get();
+    REQUIRE(m != nullptr);
+    CHECK_EQ(deepseek41::ced_skip_layer(m->c), 1);
+    const int64_t M = deepseek41::ced_compact_margin(m->c, 1), w = m->c.window;
+    CHECK_EQ(M, (int64_t)384);
+
+    unsetenv("RADIANCE_DS41_CED_COMPACT");
+    CHECK(deepseek41::ced_compact_enabled());
+    RadBatch chunk = prefill_chunk(1024, 0);
+    CHECK_EQ(deepseek41::ced_compact_range(m->c, &chunk).rn, M);
+    setenv("RADIANCE_DS41_CED_COMPACT", "0", 1);
+    CHECK(!deepseek41::ced_compact_enabled());
+    CHECK_EQ(deepseek41::ced_compact_range(m->c, &chunk).rn, (int64_t)1024);
+    setenv("RADIANCE_DS41_CED_COMPACT", "1", 1);
+    CHECK(deepseek41::ced_compact_enabled());
+
+    const auto win = [&](int64_t T, int64_t n_ahead, int64_t ckpt_next) {
+        RadBatch x = prefill_chunk(T, n_ahead);
+        x.ckpt_next = ckpt_next;
+        return deepseek41::ced_compact_range(m->c, &x);
+    };
+    deepseek41::CedWindow v = win(1024, 0, -1);
+    CHECK_EQ(v.r0, 1024 - M);
+    CHECK_EQ(v.rn, M);
+    CHECK_EQ(win(1024, M, -1).rn, (int64_t)0);
+    v = win(1024, 1000, 0);
+    CHECK_EQ(v.r0, 1024 - (M + w - 1));
+    CHECK_EQ(v.rn, M + w - 1);
+    unsetenv("RADIANCE_DS41_CED_COMPACT");
+
+    deepseek41::Cfg c40{};
+    c40.n_layer = 40;
+    c40.window = 128;
+    CHECK_EQ(deepseek41::ced_compact_margin(c40, 20), (int64_t)2560);
+}
+
+/* Regression test for the three bugs that broke partial ranges in pearce/ds41-compact-prefill:
+ *   1. lower layers (<= ccut, running on all T rows) must receive batch->positions (+0), never
+ *      cpositions (batch->positions + cw0, which shifted positions and read past positions[T-1]);
+ *   2. L.i_cand / L.i_topk prow must likewise use batch->positions + r0 below the cut and
+ *      batch->positions + cw0 + r0 above the cut;
+ *   3. upper-layer index_topk reading m.keep written by a lower candidate layer must slice m.keep
+ *      at row offset cw0 + r0, never 0 + r0. */
+TEST(ds41_ced_compact_step_keeps_lower_positions_in_bounds_and_offsets_upper_keep) {
+    Ds41Meta dm(2, false, false, 4);
+    MetaKV mk(dm.meta);
+    /* Layer 0 has ratio 0 (dense/window); layer 1 is the ratio-2 KV/index source (the cut) and
+     * writes candidate blocks (cand=1), while layers 2..3 above the cut read layer 1's index
+     * cache and slice m.keep! */
+    mk.set("deepseek41.attention.indexer.source_layers", "1,2,3");
+    mk.set("deepseek41.attention.indexer.candidate_source_layer", "1");
+    mk.set("deepseek41.attention.indexer.candidate_block_size", "4");
+    mk.set("deepseek41.attention.indexer.candidate_top_k_blocks", "8");
+
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+    build.max_tok = 1024;
+    REQUIRE_EQ(deepseek41::declare(&b, mk.meta(), &build), RAD_OK);
+    const deepseek41::Model* m = deepseek41::models[0].get();
+    REQUIRE(m != nullptr);
+    CHECK_EQ(deepseek41::ced_skip_layer(m->c), 1);
+    REQUIRE(m->keep != 0);
+
+    unsetenv("RADIANCE_DS41_CED_SKIP");
+    auto k = kit(b, {}, { 1024 }, 0);
+    /* Surround positions[0..T) with T guard elements on each side inside the same allocation so
+     * [pos_lo - T, pos_hi + T) catches shifted pointers without colliding with adjacent Kit vectors. */
+    std::vector<int32_t> guarded_pos(3 * 1024, -1);
+    std::copy(k->pos.begin(), k->pos.end(), guarded_pos.begin() + 1024);
+    k->b.positions = guarded_pos.data() + 1024;
+    k->b.ckpt_next = -1;
+
+    setenv("RADIANCE_DS41_CED_COMPACT", "0", 1);
+    const auto zero = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
+    REQUIRE_EQ(zero.size(), (size_t)1);
+    REQUIRE(steps_ok(zero));
+
+    setenv("RADIANCE_DS41_CED_COMPACT", "1", 1);
+    const auto one = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
+    REQUIRE_EQ(one.size(), (size_t)1);
+    REQUIRE(steps_ok(one));
+
+    unsetenv("RADIANCE_DS41_CED_COMPACT");
+    const auto w = deepseek41::ced_compact_range(m->c, &k->b);
+    const int64_t T = 1024, N = w.rn, cw0 = w.r0;
+    CHECK_EQ(cw0, (int64_t)640);
+    CHECK_EQ(N, (int64_t)384);
+    const auto on = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
+    REQUIRE_EQ(on.size(), (size_t)1);
+    REQUIRE(steps_ok(on));
+    CHECK(issue_hash(b, zero, { k.get() }) != issue_hash(b, on, { k.get() }));
+    CHECK_EQ(issue_hash(b, one, { k.get() }), issue_hash(b, on, { k.get() }));
+
+    const int32_t* pos_lo = k->b.positions;
+    const int32_t* pos_hi = k->b.positions + T;
+    int lower_pos = 0, upper_pos = 0, upper_keep = 0, lower_keep = 0;
+    for (const auto& is : on[0]->issues) {
+        const RecOp* ro = b.op_of(is.op);
+        REQUIRE(ro != nullptr);
+        for (const RadOperand& o : is.opd) {
+            if (o.kind == RAD_OPK_RAW && o.raw != nullptr) {
+                const auto* p = static_cast<const int32_t*>(o.raw);
+                /* Any raw operand pointing near k->pos must stay strictly inside [pos_lo, pos_hi]. */
+                if (p >= pos_lo - T && p < pos_hi + T) {
+                    CHECK(p >= pos_lo);
+                    CHECK(p + o.rows <= pos_hi);
+                    if (is.n == T) {
+                        CHECK_EQ(p, pos_lo);
+                        ++lower_pos;
+                    } else if (is.n == N && ro->op != "index_topk" &&
+                               ro->op != "index_candidates" && ro->op != "index_score") {
+                        CHECK_EQ(p, pos_lo + cw0);
+                        ++upper_pos;
+                    }
+                }
+            }
+            if (ro->op == "index_topk" && o.kind == RAD_OPK_BUF && o.handle == m->keep) {
+                if (o.offset >= cw0 * m->kwords) ++upper_keep;
+                else ++lower_keep;
+            }
+        }
+    }
+    CHECK(lower_pos > 0);
+    CHECK(upper_pos > 0);
+    CHECK(upper_keep > 0);
+    CHECK_EQ(lower_keep, 0);   /* only layers 2..3 (> cand=1, above cut=1) read m.keep */
+}
+
+/* Under --draft-suffix on --draft-suffix-max 16, max_spec widens to 16 while DSpark's trained
+ * block stays 5: declare() accepts max_spec >= block, declares RadDrafterDecl at depth=5/block=5,
+ * sizes trunk verify/context rings for 1 + 16 = 17 rows per sequence, and refuses max_spec < 5. */
+TEST(ds41_dspark_declares_and_steps_inside_a_16_token_suffix_verify_window) {
+    Ds41Meta dm(2, false, true, 3, false, /*block=*/5);
+    MetaKV mk(dm.meta);
+    RadBuilder b;
+    b.kv_block = 2;
+    ds41_encs(b);
+    b.encs.push_back({ "output.weight", ds41_head_iq8r() });
+    RadBuildCtx c = ds41_ctx(RAD_BF16, 0, 1);
+    c.max_tok = 256;
+    c.max_seqs = 4;
+    c.max_spec = 4;   /* below dspark.block_size=5: still refused */
+    c.draft_coupling = 1;
+    {
+        RadBuilder bad;
+        bad.kv_block = 2;
+        ds41_encs(bad);
+        int rc = RAD_OK;
+        (void)stderr_of([&] { rc = deepseek41::declare(&bad, mk.meta(), &c); });
+        CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    }
+
+    c.max_spec = 16;   /* --draft-suffix-max 16 verify window */
+    int rc = RAD_OK;
+    const std::string err = stderr_of([&] { rc = deepseek41::declare(&b, mk.meta(), &c); });
+    if (rc != RAD_OK) std::fprintf(stderr, "%s", err.c_str());
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(b.drafter.kind, RAD_DRAFT_BLOCK);
+    CHECK_EQ(b.drafter.depth, 5);
+    CHECK_EQ(b.drafter.block, (int64_t)5);
+    const auto& m = *deepseek41::models[0];
+    CHECK_EQ(m.g.max_spec, (int64_t)16);
+    CHECK_EQ(m.g.max_logit_rows, (int64_t)68);   /* 4 seqs * (16 + 1) */
+    CHECK_EQ(m.dsp.Q, (int64_t)20);              /* 4 seqs * 5 query block */
+
+    /* A 17-row suffix verify step followed by its 17-row context pass and 5-row query pass. */
+    auto ver = kit(b, { 17 }, {}, 17);
+    auto dctx = context_pass(b, *ver);
+    auto dqry = query_pass(b, 1, 5, 5);
+    const auto steps = run_passes(b, deepseek41::step, { ver.get(), dctx.get(), dqry.get() }, 0, 1);
+    CHECK(steps_ok(steps));
 }

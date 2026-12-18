@@ -553,9 +553,9 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
             a[p] = stage8_load(arow + (size_t)(2u * u + p) * r4d_fp8::kTileBytes, true);
     };
 
-    /* Preload the first weight supertile pair into existing `ac` registers BEFORE r4d_chain_wait()
-     * (zero extra VGPRs; hides 100% of K=1024/K=128 weight fetch and 50% of K=2048 under the
-     * preceding chained kernel; bit-identical). */
+    /* Preload the first weight supertile pair into existing `ac` registers BEFORE
+     * r4d_chain_wait_vec() (zero extra VGPRs; hides 100% of K=1024/K=128 weight fetch and 50% of
+     * K=2048 under the preceding chained kernel; bit-identical). */
     Stage8 ac[2], an[2];
     if constexpr (CH_WAIT) {
         /* At NT == 4 (M > 48) the pair held across the wait costs the chained form a second spilled
@@ -563,7 +563,7 @@ __device__ __forceinline__ void gemm_i8_kpar_body(R4D_I8KPAR_PARAMS, uint32_t rt
          * path the preload is for, so there the pair is loaded after the wait. */
         constexpr bool kPre = NT < 4u;
         if (kPre && valid_rt && wave < ngrp) aload(wave * kUG, ac);
-        r4d_chain_wait();
+        r4d_chain_wait_vec();
         if (!valid_rt) return;
         if (!kPre && wave < ngrp) aload(wave * kUG, ac);
     } else {
@@ -730,7 +730,7 @@ void gemm_i8_kpar_gated_m16_kernel(
     };
     Stage8 ac[2], an[2];
     if (wave < ngrp) aload(wave, ac);
-    if (CH::on) r4d_chain_wait();
+    if constexpr (CH::on) r4d_chain_wait_vec();
     const uint32_t col = frag_c(lane);
     const uint32_t tok = min(col, M - 1u);
     const int8_t* const xrow = Bp + (size_t)tok * b_ld + frag_k0(lane);

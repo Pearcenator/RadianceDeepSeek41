@@ -415,8 +415,9 @@ int ar8_settle(ArInst* in, int rank, int world) {
  * the even split. A link sysfs does not describe leaves the shards even. Weights apply from the first
  * element: the one-shot below `ts_min` carries the small messages, so only two-shot messages see them.
  * The table changes which link a word crosses, never its fold, so the result has the same bits
- * (r4d_ar_shards.h). Only the plain exact two-shot takes it: the coded lane form, the tiered-int8 wire
- * and the one-shot keep their own layouts. */
+ * (r4d_ar_shards.h). Both four-rank two-shot forms take it, the plain one (ar_twoshot_4rank_exact_w) and
+ * the coded one, whose kernel already reads the same table (ar_twoshot_4rank_exact_coded_w,
+ * r4d_ar_twoshot_4rank_coded_u4.h); the tiered-int8 wire and the one-shot keep their own layouts. */
 int ar4_settle(ArInst* in, int rank, int world) {
     Rendezvous& rv = rv_for(in->group);
     static std::once_flag said;
@@ -428,15 +429,32 @@ int ar4_settle(ArInst* in, int rank, int world) {
     }
     const int rc = rv_barrier(rv, rank, world);
     if (rc != RAD_OK) return rc;
+    /* Diagnostic override, not a tuning knob: R4D_AR4_SHARD_WEIGHTS=w0,w1,w2,w3 forces the table, so
+     * a board with four equal links can run the weighted plain and coded two-shot forms the way a
+     * mixed x8/x4 board does (the selftest and serve checks of outside PR #1 use it). Read after
+     * the barrier, so every rank publishes and meets whatever the environment says, and parsed by
+     * the eight-rank settings' parser. The value must be the same on every rank: a rank reading a
+     * different table hangs its peers' handshakes and folds a different message. A forced table
+     * moves words onto links that should carry more of them, so the time it reports is not the
+     * box's speed; only the bits it produces are meaningful. */
+    int forced[RAD_AR_SYM(MAX_RANKS)] = { 0 };
+    bool is_forced = false;
+    if (const char* s4 = std::getenv("R4D_AR4_SHARD_WEIGHTS")) {
+        is_forced = RAD_AR_FN(ar_shard_weights_parse)(s4, world, forced);
+        if (!is_forced && rank == 0)
+            std::fprintf(stderr, "[" RAD_AR_TAG "] R4D_AR4_SHARD_WEIGHTS '%s': not %d comma-separated "
+                         "non-negative integers, ignored\n", s4, world);
+    }
     double gbs[RAD_AR_SYM(MAX_RANKS)] = { 0 };
     for (int r = 0; r < world; ++r) gbs[r] = RAD_AR_FN(ar_link_gbs)(rv.ar8_link[r]);
     int w[RAD_AR_SYM(MAX_RANKS)] = { 0 };
-    if (!RAD_AR_FN(ar_weights_duplex)(gbs, world, w)) return RAD_OK;   /* a rate unknown: even */
-    bool same = true;
+    if (!is_forced && !RAD_AR_FN(ar_weights_duplex)(gbs, world, w)) return RAD_OK;  /* a rate unknown */
+    if (is_forced) std::memcpy(w, forced, sizeof w);
+    bool same = !is_forced;   /* a forced table is weighted even when every weight is equal */
     for (int r = 1; r < world; ++r) same = same && w[r] == w[0];
     if (same) return RAD_OK;                                        /* equal links: even */
     const RAD_AR_LINK_T* all = rv.ar8_link;
-    std::call_once(said, [all, world, &w] {
+    std::call_once(said, [all, world, &w, is_forced] {
         std::string l;
         for (int r = 0; r < world; ++r) {
             char one[96];
@@ -444,8 +462,12 @@ int ar4_settle(ArInst* in, int rank, int world) {
                           all[r].gts, all[r].width, RAD_AR_FN(ar_link_gbs)(all[r]), w[r]);
             l += one;
         }
-        std::fprintf(stderr, "[" RAD_AR_TAG "] four-rank exact two-shot shard weights from the slowest PCIe hop of "
-                     "each card:%s\n", l.c_str());
+        if (is_forced)
+            std::fprintf(stderr, "[" RAD_AR_TAG "] four-rank exact two-shot shard weights forced by "
+                         "R4D_AR4_SHARD_WEIGHTS, not derived from the links:%s\n", l.c_str());
+        else
+            std::fprintf(stderr, "[" RAD_AR_TAG "] four-rank exact two-shot shard weights from the slowest PCIe hop of "
+                         "each card:%s\n", l.c_str());
     });
     in->shard_weighted = 1;
     std::memcpy(in->shard_w, w, sizeof(in->shard_w));
@@ -548,6 +570,17 @@ int build(ArInst* in, int rank, int world, long long max_numel, int dtype_code, 
             in->slot16 = need16;
             in->slot_bytes = need16 * 16;
         }
+#if RAD_AR_EXTENDED
+        /* The coded form of the four-rank shard pair is 1/128 wider than the plain one. */
+        if (world == 4 && dtype_code == 0 && !host) {
+            const long coded = align16(
+                RAD_AR_FN(ar_twoshot_4rank_coded_w_bytes)((long)cap_numel, in->shard_w));
+            if (coded > in->slot_bytes) {
+                in->slot_bytes = coded;
+                in->slot16 = coded / 16;
+            }
+        }
+#endif
     }
 
     int maxb = 0, nb_design = 0, max_peers = 0;
@@ -1800,6 +1833,21 @@ extern "C" int RAD_AR_FN(rad_ar_twoshot_4rank_exact)(const RadArgs* a, RadStream
         const bool lane = RAD_AR_FN(geti_or)(a, "overlap", 0) == 1;
 #if RAD_AR_EXTENDED
         const bool want_coded = lane || (!in->host && (long long)n * in->esize >= 262144LL);
+        if (weights && !in->host && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
+            RAD_AR_FN(ar_twoshot_4rank_coded_w_ok)(n, in->dtype, in->slot16, weights)) {
+            const long gate = link_gate(a), early = off + n < c.numel ? 0L : gate;
+            traffic_twoshot(in, n, weights, kTrCoded, 121, 160);
+            RAD_AR_TRY("ar_twoshot_4rank_exact (coded, weighted)",
+                RAD_AR_FN(ar_twoshot_4rank_exact_coded_w)(in->peer_scratch[0], in->peer_scratch[1], in->peer_scratch[2],
+                                                   in->peer_flags[0], in->peer_flags[1], in->peer_flags[2],
+                                                   in->my_scratch, in->my_flags, in->my_seq, in->slot16,
+                                                   inp, out, n, in->rank, (long)(uintptr_t)s,
+                                                   lane ? 16L : c.nblocks, 256L, c.drain, c.acq, c.pub,
+                                                   early, early ? in->gate_ctr : 0L, ar_chain(a, n),
+                                                   weights));
+            if (early) return RAD_LINK_ENDED;
+            continue;
+        }
         if (!weights && want_coded && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&
 #else
         if (lane && RAD_AR_FN(geti_or)(a, "coded", 1) != 0 &&

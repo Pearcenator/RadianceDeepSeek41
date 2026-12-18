@@ -9,12 +9,11 @@
 # Start the server with RADIANCE_DS41_CHAIN=1. The lossless layer-20 prefill skip needs no
 # environment variable (it is on unless RADIANCE_DS41_CED_SKIP=0). At 4,096-token chunks with
 # an 8,192-token checkpoint interval at most 1 of 2 chunks skip layer 21 and up, and a
-# follow-up turn resumes from the last boundary, so it re-reads at most 8,192 tokens of the
-# conversation; a conversation
-# shorter than one interval has no resume point at all and re-reads from the start.
+# follow-up turn resumes from the tail window snapshot (from 528 tokens up under
+# prefix-resume: nearest) or the last 8,192-token interval boundary.
 #
 # 262144-token context at 6 sequences keeps the KV cache at 3.3 GiB a card (2.2 KiB a token).
-# --host-mib leaves 24 GiB of this host outside the pinned pools for the OS and the page cache of
+# --host-mib leaves 135 GiB of this host outside the pinned pools for the OS and the page cache of
 # the 103 GiB ngram table, which is mapped from the container and read on every match; take any
 # host-pool memory you add straight off that page cache.
 #
@@ -26,7 +25,7 @@ server:
   kernels: libr4d,spechub,libavx,libgeneric,libref
 memory:
   gpu-memory-mib: 32256
-  host-mib: 237568
+  host-mib: 123904          # pin budget; lower this (not host-pool-mib) on smaller RAM hosts
 models:
   deepseek-v4.1-flash:
     aliases: [deepseek41, deepseek-v4.1-flash-1214]
@@ -36,12 +35,14 @@ models:
     tp: 3
     tp-wire: exact
     placement: expert_tiered
+    place-shadow-slots: 8
+    place-turnover-floor: 8
     draft-expert-placement: auto
     embedding-placement: ram
     vision-tower-placement: ram     # read once per image; on the card it costs 926 MiB of VRAM
     ngram-placement: disk
-    host-pool-mib: 99137
-    weights-disk-tier: true         # only overflow lands here; see the disk share above
+    host-pool-mib: 99137   # holds non-VRAM experts across all ranks; do not lower below this
+    weights-disk-tier: false        # refuses boot instead of silently spilling experts onto NVMe
     expert-profile: /models/ds41-1214-live-expert-profile-43l.json
     expert-pin-top: 0.0245
     max-model-len: 262144
@@ -54,7 +55,7 @@ models:
     prefill-span-min: 0
     prefill-span-first: on
     prefill-span-pass: step
-    prefix-cache-mib: 2048
+    prefix-cache-mib: 4096
     prefix-cache-ttl: 0
     prefix-resume: nearest
     kv-cache-dtype: fp8

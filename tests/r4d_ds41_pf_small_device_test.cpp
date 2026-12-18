@@ -276,15 +276,20 @@ void run_post_collapse(Fn fn) {
     }
 }
 
-void run_gemm(Fn fn, int N, int K, const char* label) {
+void run_gemm(Fn fn, int N, int K, bool w_bf16, const char* label) {
     for (long M : { 1L, 6L, 4096L, 8192L }) {
         Device<uint16_t> dx(bf_vec((size_t)M * K, 0xa0a + (uint64_t)M + (uint64_t)N, 1.0f));
-        Device<uint16_t> dw(bf_vec((size_t)N * K, 0xb0b + (uint64_t)N, 1.0f));
+        Device<uint16_t> dw_bf(w_bf16 ? bf_vec((size_t)N * K, 0xb0b + (uint64_t)N, 1.0f)
+                                      : std::vector<uint16_t>{ 0 });
+        Device<float> dw_f(!w_bf16 ? f_vec((size_t)N * K, 0xb0b + (uint64_t)N, 1.0f)
+                                   : std::vector<float>{ 0.0f });
         Device<float> dy(std::vector<float>((size_t)M * N, 0.0f));
-        RadParam ps[] = { pint("N", N), pint("K", K), pstr("w_dtype", "bf16"), pint("chain", 1) };
+        RadParam ps[] = { pint("N", N), pint("K", K), pstr("w_dtype", w_bf16 ? "bf16" : "f32"),
+                          pint("chain", 1) };
         RadTensor ts[3] = {
             tens(dx.p, RAD_BF16, { M, K }, { K, 1 }),
-            tens(dw.p, RAD_BF16, { N, K }, { K, 1 }),
+            tens(w_bf16 ? (void*)dw_bf.p : (void*)dw_f.p, w_bf16 ? RAD_BF16 : RAD_F32, { N, K },
+                 { K, 1 }),
             tens(dy.p, RAD_F32, { M, N }, { N, 1 }),
         };
         RadArgs a{};
@@ -475,8 +480,10 @@ int main(int argc, char** argv) {
     if (want("mhc_mix")) run_mhc_mix(f_mix, sc_mix);
     if (want("mhc_post_collapse_rmsnorm")) run_post_collapse(f_post);
     if (want("gemm_nt_f32")) {
-        run_gemm(f_gemm, 1024, 5120, "N=1024 K=5120");
-        run_gemm(f_gemm, 96, 5120, "N=96 K=5120");
+        run_gemm(f_gemm, 1024, 5120, true, "N=1024 K=5120 bf16");
+        run_gemm(f_gemm, 96, 5120, true, "N=96 K=5120 bf16");
+        run_gemm(f_gemm, 96, 5120, false, "N=96 K=5120 f32");
+        run_gemm(f_gemm, 1024, 5120, false, "N=1024 K=5120 f32");
     }
     if (want("had_quant_act_i8g")) {
         run_had_quant(f_hq, 5120, 1, "n=5120");

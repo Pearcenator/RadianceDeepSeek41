@@ -492,6 +492,21 @@ TEST(tp_below_one_is_refused) {
     CHECK_EQ(parse({ "--tp", "1" }, &c), RAD_OK);
 }
 
+TEST(expert_fast_adapt_is_opt_in) {
+    Config c;
+    CHECK(!c.expert_fast_adapt);
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(c.expert_fast_adapt);
+}
+
+TEST(early_promotion_is_a_separate_opt_in) {
+    Config c;
+    CHECK_EQ(parse({ "--expert-fast-adapt" }, &c), RAD_OK);
+    CHECK(!c.expert_early_promote);
+    CHECK_EQ(parse({ "--expert-early-promote" }, &c), RAD_OK);
+    CHECK(c.expert_early_promote);
+}
+
 /* A span is a whole number of intervals, one or more; 1 is the default and plans as before. */
 TEST(a_prefill_span_below_one_interval_is_refused) {
     Config c;
@@ -526,6 +541,10 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse_fresh({ "--prefill-span-pass", "piece" }), RAD_OK);
 
     /* --prefill-tail-snapshot: on by default, off and on parse, nothing else does. */
+    CHECK(!d.prefill_tail_64);
+    Config margin;
+    CHECK_EQ(parse({ "--prefill-tail-64" }, &margin), RAD_OK);
+    CHECK(margin.prefill_tail_64);
     CHECK(d.prefill_tail_snapshot);
     Config t;
     CHECK_EQ(parse({ "--prefill-tail-snapshot", "off" }, &t), RAD_OK);
@@ -717,7 +736,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefix-resume", { "nearest" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
-        { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
+        { "--draft-window", { "fixed" } }, { "--draft-confidence", { "head.bin" } },
+        { "--draft-short-from", { "4" } },
         { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
         { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
@@ -1421,6 +1441,28 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "block" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-min", "4", "--draft-depth-max", "3" }),
              RAD_E_INVAL);
+}
+
+/* --draft-confidence FILE is off unless given a folded confidence head, and is the only rule that
+ * chooses the window: it excludes --draft-window adaptive and --draft-depth adaptive. */
+TEST(draft_confidence_is_off_by_default_and_excludes_the_other_window_rules) {
+    Config c;
+    CHECK_EQ(parse({}, &c), RAD_OK);
+    CHECK(c.draft_conf_file.empty());
+    Config a;
+    CHECK_EQ(parse({ "--draft-confidence", "head.bin", "--num-speculative-tokens", "5" }, &a), RAD_OK);
+    CHECK_EQ(a.draft_conf_file, std::string("head.bin"));
+    /* The shown default is not a file name. */
+    CHECK_EQ(parse({ "--draft-confidence", "off" }, &a), RAD_OK);
+    CHECK(a.draft_conf_file.empty());
+    CHECK_EQ(parse_fresh({ "--draft-confidence" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-window", "adaptive" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-window", "fixed" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-depth", "adaptive" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-confidence", "head.bin", "--draft-depth", "fixed" }), RAD_OK);
+    /* Without the flag the same two settings are still allowed. */
+    CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive" }), RAD_OK);
+    CHECK_EQ(parse_fresh({ "--draft-window", "adaptive" }), RAD_OK);
 }
 
 /* --draft-depth-load is off unless asked for: the load-aware rule of the adaptive chain. It needs
@@ -2136,7 +2178,7 @@ TEST(usage_names_every_flag_it_documents) {
      * for, so a flag added without a help line is caught. */
     const std::string text = stderr_of([] { config_usage("radiance"); });
     for (const char* f : { "--model", "--host-pool-mib", "--kv-cache-dtype",
-                           "--num-speculative-tokens", "--draft-window", "--draft-coupling", "--draft-verify",
+                           "--num-speculative-tokens", "--draft-window", "--draft-confidence", "--draft-coupling", "--draft-verify",
                            "--checkpoint-policy",
                            "--prefix-cache-mib", "--prefix-cache-ttl", "--tp-wire",
                            "--embedding-placement", "--ngram-placement",

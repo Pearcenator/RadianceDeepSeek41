@@ -106,20 +106,72 @@ int Engine::run_encodes() {
         return RAD_E_STATE;
     }
     const int64_t max_p = enc.max_patches;
+    const int64_t max_rows = enc.merge > 1 ? max_p / enc.merge : max_p;
     const int64_t n_embd = enc.n_embd;
     const bool one_grid = enc.one_grid != 0;
     /* While other sequences are running, cap each pass to one non-separator segment so decode
      * lanes step between segments instead of waiting behind a full max_patches batch. */
     const bool one_seg = sched_.has_running();
 
+    auto cache_key_of = [&](const mm::Item& it) -> MmCacheKey {
+        uint64_t th = 0xcbf29ce484222325ull;
+        for (uint8_t t : it.types) { th ^= t; th *= 0x100000001b3ull; }
+        MmCacheKey k;
+        k.key_hi = it.key_hi;
+        k.key_lo = it.key_lo;
+        k.types_hash = th;
+        k.n_rows = it.n_rows();
+        k.n_expand = (int64_t)it.expand.size();
+        k.n_aux = enc.n_aux;
+        k.audio = audio;
+        return k;
+    };
+    auto cache_lookup = [&](mm::Item& it) -> bool {
+        if (it.key_hi == 0 && it.key_lo == 0) return false;
+        const auto hit = mm_cache_idx_.find(cache_key_of(it));
+        if (hit == mm_cache_idx_.end()) return false;
+        mm_cache_.splice(mm_cache_.begin(), mm_cache_, hit->second);
+        it.embd = hit->second->embd;
+        it.aux_embd = hit->second->aux_embd;
+        it.seg_done = it.n_seg;
+        it.encoded = true;
+        it.pixels.clear();
+        it.pixels.shrink_to_fit();
+        return true;
+    };
+    auto cache_store = [&](const mm::Item& it) {
+        if ((it.key_hi == 0 && it.key_lo == 0) || it.embd.empty()) return;
+        int64_t bytes = (int64_t)(it.embd.size() * sizeof(uint16_t));
+        for (const auto& plane : it.aux_embd) bytes += (int64_t)(plane.size() * sizeof(uint16_t));
+        if (bytes <= 0 || bytes > kMmCacheBudget) return;
+        const MmCacheKey k = cache_key_of(it);
+        if (auto prev = mm_cache_idx_.find(k); prev != mm_cache_idx_.end()) {
+            mm_cache_bytes_ -= prev->second->bytes;
+            mm_cache_.erase(prev->second);
+            mm_cache_idx_.erase(prev);
+        }
+        while (mm_cache_bytes_ + bytes > kMmCacheBudget && !mm_cache_.empty()) {
+            mm_cache_bytes_ -= mm_cache_.back().bytes;
+            mm_cache_idx_.erase(mm_cache_.back().key);
+            mm_cache_.pop_back();
+        }
+        mm_cache_.push_front(MmCacheEntry{ k, it.embd, it.aux_embd, bytes });
+        mm_cache_idx_[k] = mm_cache_.begin();
+        mm_cache_bytes_ += bytes;
+    };
+
     std::vector<BatchBuilder::EncoderPart> parts;
-    int64_t np = 0;
+    int64_t np = 0, pass_rows = 0;
     int32_t seg_grid = 0;
     int non_sep_segs = 0;
     for (auto& ip : items) {
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
             it.encoded || (it.kind == mm::Kind::Audio) != audio) continue;
+        if (it.seg_done == 0 && it.embd.empty() && cache_lookup(it)) {
+            ++n_items;
+            continue;
+        }
         if (it.seg_done == 0 && it.embd.empty()) {
             if (it.n_rows() < 0 || enc.n_embd <= 0 || enc.n_aux < 0 ||
                 enc.n_aux > RAD_ENCODER_MAX_AUX ||
@@ -148,15 +200,27 @@ int Engine::run_encodes() {
              * of one tile) keeps the ordinary geometry rule below. */
             const bool sep = it.seg_is_sep(seg);
             const int64_t seg_p = it.patch_at(seg + 1) - it.patch_at(seg);
+            const int64_t seg_rows = it.row_at(seg + 1) - it.row_at(seg);
             if (seg_p > max_p) {
                 RAD_ERR("encoder: a segment of %lld patches does not fit a pass of %lld",
                         (long long)seg_p, (long long)max_p);
                 return RAD_E_STATE;
             }
+            if (enc.merge > 1 && seg_rows > max_rows) {
+                RAD_ERR("encoder: a segment of %lld output rows does not fit a pass of %lld",
+                        (long long)seg_rows, (long long)max_rows);
+                return RAD_E_STATE;
+            }
             if (one_grid && !sep && np > 0 && seg_grid != 0 && g != seg_grid) break;
             if (one_seg && !sep && non_sep_segs > 0) break;
-            if (np + seg_p > max_p) break;
+            if (np + seg_p > max_p || (enc.merge > 1 && pass_rows + seg_rows > max_rows)) {
+                if (pass_rows > 0 && enc.merge > 1 && pass_rows + seg_rows > max_rows)
+                    RAD_DEBUG("encoder: split image batch at %lld of %lld rows before %lld more",
+                              (long long)pass_rows, (long long)max_rows, (long long)seg_rows);
+                break;
+            }
             np += seg_p;
+            pass_rows += seg_rows;
             if (!sep) { seg_grid = g; ++non_sep_segs; }
         }
         if (seg == first) break;
@@ -344,6 +408,7 @@ int Engine::run_encodes() {
                 it.encoded = true;
                 it.pixels.clear();
                 it.pixels.shrink_to_fit();
+                cache_store(it);
                 ++n_items;
                 if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
             }

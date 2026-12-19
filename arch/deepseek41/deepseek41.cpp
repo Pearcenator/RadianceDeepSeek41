@@ -411,6 +411,10 @@ struct Dsp {
     rad_buf src = 0, c = 0, cn = 0, ckv = 0, ckvn = 0;
     /* the query pass, Q rows */
     rad_buf x = 0, xn = 0, h0 = 0, h1 = 0, pre_a = 0, pre_f = 0, post = 0, comb = 0;
+    /* The head's own pre-norm collapse (the `x` of the final collapse + norm ops), persistent so the
+     * engine can read the rows back for --draft-confidence (the release's confidence head reads the
+     * block's pre-norm hidden rows). The fused ops only write it, so every layer keeps `x`. */
+    rad_buf hx = 0;
     rad_buf qr = 0, qrn = 0, q = 0, kv_ = 0, kvn = 0, o = 0, oa = 0, oa_g = 0, attn_out = 0, poff = 0, apos = 0;
     rad_buf fin = 0, rows = 0, logits = 0, cand_ = 0, unary = 0, pairs = 0, gath = 0, tokens = 0;
     rad_buf couple_draws = 0, couple_state = 0;
@@ -2278,6 +2282,7 @@ static int layer(RadBuilder* b, Model& m, Layer& L, int l) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
@@ -2564,6 +2569,7 @@ static int dsp_stage_ops(RadBuilder* b, Model& m, Layer& L, int st_idx) {
     s.cfg.norm_topk = c.norm_topk;
     s.cfg.sigmoid_router = 1;
     s.cfg.router_score = "sqrtsoftplus";
+    s.cfg.router_w_bf16 = 1;
     s.cfg.route_scale = c.route_scale;
     s.cfg.swiglu_limit = c.swiglu_limit;
     s.cfg.shared_ungated = 1;
@@ -2692,6 +2698,11 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
     mw.sout = bf("dspark_shared_out", { Q, D });
     mw.sgate = bf("dspark_shared_one", { Q, 1 });
     d.fin = bf("dspark_final", { Q, D });
+    /* Persistent when --draft-confidence / RADIANCE_DS41_CONF_HEAD=1 asks to read head rows back;
+     * otherwise alias transient d.x so default op-graph hashes and VRAM arena stay unchanged. */
+    const char* ch_env = getenv("RADIANCE_DS41_CONF_HEAD");
+    const bool conf_head_on = ch_env && *ch_env && *ch_env != '0';
+    d.hx = conf_head_on ? decl_b(b, nm.f("dspark_head_x"), RAD_BF16, { Q, D }, RAD_BUF_PERSIST) : d.x;
     d.rows = bf("dspark_head_in", { Q, D });
     d.logits = decl_b(b, nm.f("dspark_logits"), RAD_F32, { Q, g.n_vocab });
     d.cand_ = decl_b(b, nm.f("dspark_cand"), RAD_I32, { Q, R });
@@ -2802,19 +2813,19 @@ static int dsp_declare(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
 
     /* ---- the head: the last stage's ffn gates collapse the streams, its norm, the trunk's lm_head */
     if (!d.st.empty()) {
-        d.pcn_fin = post_collapse_norm(b, m, Q, d.norm, d.act.x, d.h1, d.h0, d.pre_f, d.x,
+        d.pcn_fin = post_collapse_norm(b, m, Q, d.norm, d.act.x, d.h1, d.h0, d.pre_f, d.hx,
                                        d.fin, d.post, d.comb);
         if (d.pcn_fin && !m.zero && g.world == 4 && m.ar_pcn4) {
             const int wmode = (!g.wire_exact && g.world == 4) ? 6 : 0;
             d.ar_pcn_fin = ar_post_collapse_norm(b, m, Q, wmode, d.norm, d.act.x, d.h1, d.post,
-                                                 d.comb, d.h0, d.pre_f, d.x, d.fin);
+                                                 d.comb, d.h0, d.pre_f, d.hx, d.fin);
         }
     }
-    if (!d.pcn_fin) d.cn_fin = collapse_norm(b, m, Q, d.norm, d.h0, d.pre_f, d.x, d.fin);
+    if (!d.pcn_fin) d.cn_fin = collapse_norm(b, m, Q, d.norm, d.h0, d.pre_f, d.hx, d.fin);
     if (!d.pcn_fin && !d.cn_fin) {
         d.contract = op(b, "mhc_collapse", { RAD_RANGE("M", 1, Q), RAD_INT("n", D), RAD_INT("hc", c.hc), RAD_STR("dtype", "bf16") },
-                        {}, { d.h0, d.pre_f }, { d.x });
-        d.fnorm = rmsnorm(b, m, Q, d.norm, D, d.x, d.fin);
+                        {}, { d.h0, d.pre_f }, { d.hx });
+        d.fnorm = rmsnorm(b, m, Q, d.norm, D, d.hx, d.fin);
     }
     if (!m.zero && g.world == 4 && m.ar_pcn4) {
         const bool ti8 = !g.wire_exact && g.world == 4;
@@ -3272,6 +3283,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.calib_hi = ctx->calib_layer_hi > ctx->calib_layer_lo ? ctx->calib_layer_hi : (int)c.n_layer;
     }
     for (int l = 0; l < c.n_layer; ++l) DS_TRY(layer(b, m, m.layers[(size_t)l], l));
+    {
+        int routers = 0, held = 0;
+        for (const Layer& L : m.layers)
+            if (L.moe.glm_router.projection) {
+                ++routers;
+                held += L.moe.glm_router.c.w_bf16;
+            }
+        rad_note(b, "routers held as bf16 (every stored value a bf16 value): %d of %d", held, routers);
+    }
     /* A layer whose next consumer declared the fused form can hand it the sum. The MoE block
      * skips its own all-reduce only while the step is inside that form's row cap, so a wide
      * prefill still reduces on its own and the plain post_collapse_norm runs. */
@@ -3787,11 +3807,11 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
                         RAD_W(nx->attn_norm), brows(d.xn, T));
         else if (!nx && d.ar_pcn_fin && hand_ar)
             RAD_ISSUE_N(x, d.ar_pcn_fin, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
-                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.hx, T),
                         RAD_W(d.norm), brows(d.fin, T));
         else if (!nx && d.pcn_fin)
             RAD_ISSUE_N(x, d.pcn_fin, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
-                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+                        brows(d.comb, T), brows(d.h0, T), brows(d.pre_f, T), brows(d.hx, T),
                         RAD_W(d.norm), brows(d.fin, T));
         else
             RAD_ISSUE_N(x, L.post_f, T, brows(d.act.x, T), brows(d.h1, T), brows(d.post, T),
@@ -3800,11 +3820,11 @@ static void dsp_query(RadCtx* x, Model& m, const RadBatch* batch) {
 
     if (d.pcn_fin) {
     } else if (d.cn_fin) {
-        RAD_ISSUE_N(x, d.cn_fin, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T),
+        RAD_ISSUE_N(x, d.cn_fin, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.hx, T),
                     RAD_W(d.norm), brows(d.fin, T));
     } else {
-        RAD_ISSUE_N(x, d.contract, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.x, T));
-        RAD_ISSUE_N(x, d.fnorm, T, brows(d.x, T), RAD_W(d.norm), brows(d.fin, T));
+        RAD_ISSUE_N(x, d.contract, T, brows(d.h0, T), brows(d.pre_f, T), brows(d.hx, T));
+        RAD_ISSUE_N(x, d.fnorm, T, brows(d.hx, T), RAD_W(d.norm), brows(d.fin, T));
     }
     const int64_t N = batch->n_out;
     if (N <= 0) return;

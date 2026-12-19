@@ -2501,7 +2501,10 @@ int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std:
     }
     int64_t bh = 0, bw = 0;
     ds41_plan(h, w, c.patch, c.merge, c.max_image_tokens, &bh, &bw);
-    if (bh <= 0 || bw <= 0 || (bh / c.patch) * (bw / c.patch) > c.max_patches) {
+    const int64_t gh = bh / c.patch, gw = bw / c.patch;
+    const int64_t rh = (gh + c.merge - 1) / c.merge, rw = (gw + c.merge - 1) / c.merge;
+    const int64_t max_rows = c.max_patches / ((int64_t)c.merge * c.merge);
+    if (bh <= 0 || bw <= 0 || gh * gw > c.max_patches || rh * rw > max_rows) {
         if (why) *why = "DeepSeek-V4.1 image is empty after resize or exceeds one encoder pass";
         return RAD_E_INVAL;
     }

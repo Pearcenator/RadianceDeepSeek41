@@ -23,6 +23,13 @@ struct GlmRouter {
         int vl = 0;
         /* Optional [experts] permutation when the MoE block relabels its experts by rate/heat. */
         const int32_t* row_order = nullptr;
+        /* The projection held as bf16 where the stored f32 weight is all bf16 values
+         * (rad_weight_bf16_exact), and read by gemm_nt_f32's bf16-weight form: the loader's
+         * narrowing leaves each value as it was, and that form makes the same sums in the same
+         * order from each weight widened back to the same f32, so the logits keep their bits and
+         * the router reads half the bytes. A weight with any other value keeps the f32 form. After
+         * declare, the router's own copy says which it took. */
+        int w_bf16 = 0;
     };
     struct Src {
         const char *weight = nullptr, *correction = nullptr;
@@ -38,6 +45,76 @@ struct GlmRouter {
     rad_op op_project = 0, op_select = 0, op_select_vl = 0;
     SplitF32Proj split{};
 
+    /* Row-split prefill routing: each rank projects and selects its own contiguous run of rows in
+     * full, then all ranks gather only the selected IDs and weights (2 * top_k words/row instead
+     * of `experts` F32 logits). Every row belongs to one rank, so every ID and weight is bit-for-bit
+     * identical to the replicated path. Rounding each rank's run up to a multiple of 8 rows keeps
+     * the GEMM tile-aligned and guarantees 16-byte gather alignment (8 * 4B = 32B) for any top_k. */
+    static constexpr int64_t kRowSplitMin = 1024;
+    rad_buf row_ids = 0, row_weights = 0;
+    rad_op zero_ids = 0, zero_weights = 0, gather_ids = 0, gather_weights = 0;
+    rad_op copy_ids = 0, copy_weights = 0;
+
+    static int64_t row_pitch(int64_t n, int64_t world) {
+        return ((n + 8 * world - 1) / (8 * world)) * 8;
+    }
+
+    int declare_rows(RadBuilder* b, Names& nm, const char* name) {
+        if (g.world < 2 || 2 * c.top_k >= c.experts) return RAD_OK;
+        const int64_t n = c.rows;
+        const int64_t pitch = std::min(n, row_pitch(n, g.world));
+        row_ids = decl_b(b, nm.f("%s.row_ids", name), RAD_I32, { g.world * pitch, c.top_k });
+        row_weights = decl_b(b, nm.f("%s.row_weights", name), RAD_F32, { g.world * pitch, c.top_k });
+        if (!row_ids || !row_weights) return RAD_E_INVAL;
+        auto zero = [&](rad_buf dst, const char* dtype) {
+            return rw(b, RAD_OP(b, "fill", RAD_PARAMS(RAD_RANGE("M", 1, pitch),
+                           RAD_INT("n", c.top_k), RAD_STR("dtype", dtype),
+                           RAD_F64("value", 0.0)), RAD_NOWEIGHTS),
+                      {}, { dst });
+        };
+        auto gather = [&](rad_buf src, rad_buf dst) {
+            /* all_gather moves raw 32-bit words; f32 sets the 4-byte word size for both
+             * payloads while IDs remain i32 through selection and copy. */
+            return rw(b, RAD_OP(b, "all_gather", RAD_PARAMS(RAD_INT("world_size", g.world),
+                           RAD_RANGE("numel", c.top_k, pitch * c.top_k),
+                           RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
+                      { src }, { dst });
+        };
+        zero_ids = zero(w.ids, "i32");
+        zero_weights = zero(w.weights, "f32");
+        gather_ids = gather(w.ids, row_ids);
+        gather_weights = gather(w.weights, row_weights);
+        copy_ids = cast_op(b, n, c.top_k, "i32", "i32", row_ids, w.ids);
+        copy_weights = cast_op(b, n, c.top_k, "f32", "f32", row_weights, w.weights);
+        return zero_ids && zero_weights && gather_ids && gather_weights && copy_ids && copy_weights
+                   ? RAD_OK : RAD_E_INVAL;
+    }
+
+    bool step_rows(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first) const {
+        const int64_t min_rows = std::max<int64_t>(kRowSplitMin, 64 * g.world);
+        if (!gather_ids || rows < min_rows || rows > c.rows || first || output_first) return false;
+        const int64_t pitch = row_pitch(rows, g.world);
+        if (pitch > c.rows) return false;
+        const int64_t off = g.rank * pitch;
+        const int64_t count = std::max<int64_t>(0, std::min(pitch, rows - off));
+        if (count < pitch) {
+            RAD_ISSUE_N(ctx, zero_ids, pitch, brows(w.ids, pitch));
+            RAD_ISSUE_N(ctx, zero_weights, pitch, brows(w.weights, pitch));
+        }
+        if (count > 0) {
+            RAD_ISSUE_N(ctx, op_project, count, brow_slice(w.input, off, count, g.n_embd),
+                        RAD_W(projection), brows(w.logits, count));
+            select(ctx, count);
+        }
+        RAD_ISSUE_N(ctx, gather_ids, pitch * c.top_k, brows(w.ids, pitch),
+                    brows(row_ids, g.world * pitch));
+        RAD_ISSUE_N(ctx, gather_weights, pitch * c.top_k, brows(w.weights, pitch),
+                    brows(row_weights, g.world * pitch));
+        RAD_ISSUE_N(ctx, copy_ids, rows, brows(row_ids, rows), brows(w.ids, rows));
+        RAD_ISSUE_N(ctx, copy_weights, rows, brows(row_weights, rows), brows(w.weights, rows));
+        return true;
+    }
+
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, const char* name,
                 const Config& cfg, const Wire& wire, const Src& src) {
         g = geom;
@@ -52,8 +129,14 @@ struct GlmRouter {
         const char *pn = nm.f("%s.weight", name), *cn = nm.f("%s.correction", name);
         RAD_ARCH_TRY(map_copy(b, pn, src.weight));
         RAD_ARCH_TRY(map_copy(b, cn, src.correction));
-        projection = decl_w(b, pn, RAD_F32, { c.experts, g.n_embd }, RAD_ACCESS_PER_TOKEN,
-                            RAD_SHARD_NONE, grp_layer(layer));
+        RadEncoding penc{};
+        const bool plain_bf16 = (rad_weight_encoding(b, pn, &penc, nullptr, nullptr) == RAD_OK &&
+                                 penc.n_planes == 1 && !std::strcmp(penc.scheme, "plain") &&
+                                 !penc.transform[0] && penc.plane[0].dtype == RAD_BF16);
+        const bool wb = c.w_bf16 && (rad_weight_bf16_exact(b, pn) == 1 || plain_bf16);
+        c.w_bf16 = wb ? 1 : 0;
+        projection = decl_w(b, pn, wb ? RAD_BF16 : RAD_F32, { c.experts, g.n_embd },
+                            RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(layer));
         correction = decl_w(b, cn, RAD_F32, { c.experts }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                             grp_layer(layer));
         if (!projection || !correction) return RAD_E_INVAL;
@@ -64,13 +147,18 @@ struct GlmRouter {
             RAD_ARCH_TRY(rad_weight_row_order(b, correction, c.row_order, c.experts));
         }
         op_project = rw(b,
-                        RAD_OP(b, "gemm_nt_f32",
-                               RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
-                                          RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(projection)),
+                        wb ? RAD_OP(b, "gemm_nt_f32",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                               RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16"),
+                                               RAD_STR("w_dtype", "bf16")),
+                                    RAD_WEIGHTS(projection))
+                           : RAD_OP(b, "gemm_nt_f32",
+                                    RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", c.experts),
+                                               RAD_INT("K", g.n_embd), RAD_STR("dtype", "bf16")),
+                                    RAD_WEIGHTS(projection)),
                         { w.input }, { w.logits });
         RAD_ARCH_TRY(split.declare(b, nm, g, name, c.rows, c.experts, g.n_embd, projection, w.input,
-                                   w.logits));
+                                   w.logits, wb));
         if (c.score)
             op_select =
                 rw(b,
@@ -120,6 +208,7 @@ struct GlmRouter {
                    { w.logits }, { w.ids, w.weights });
             if (!op_select_vl) return RAD_E_INVAL;
         }
+        RAD_ARCH_TRY(declare_rows(b, nm, name));
         return op_project && op_select ? RAD_OK : RAD_E_INVAL;
     }
     bool masked() const { return op_select_vl != 0; }
@@ -148,6 +237,7 @@ struct GlmRouter {
                     brow_slice(w.weights, output_first, rows, c.top_k));
     }
     void step(RadCtx* ctx, int64_t first, int64_t rows, int64_t output_first = 0) const {
+        if (step_rows(ctx, first, rows, output_first)) return;
         project(ctx, first, rows, output_first);
         select(ctx, rows, output_first);
     }

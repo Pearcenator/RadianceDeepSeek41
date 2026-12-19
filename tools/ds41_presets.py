@@ -187,8 +187,8 @@ PUBLISHED = {(tp, ram) for tp, ram, *_ in CELLS}
 #: a 0.0% dropped n-gram page cache; the remaining 17 rows carry Dec 16, 2026 cell-harness figures
 #: (repeat 4 of a 400-token generation and one cold 16,000-token prompt).
 MEASURED = {
-    (4, 256): {"date": "Dec 18 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (146.5, 3.21),
-               "prose": (76.6, 1.59), "reason": (99.1, 2.07), "pf": 4448},
+    (4, 256): {"date": "Dec 19 2026 (BetterBench 0.6.1, 0% dropped n-gram cache)", "code": (142.9, 3.06),
+               "prose": (79.2, 1.60), "reason": (96.6, 1.94), "pf": 4442},
     (4, 192): {"date": "Dec 16 2026", "code": (141.2, 3.08), "prose": (65.6, 1.45),
                "reason": (135.4, 2.98), "pf": 3950},
     (4, 128): {"date": "Dec 16 2026 (at 2,048 chunk)", "code": (139.5, 3.08), "prose": (65.6, 1.45),
@@ -335,6 +335,8 @@ def cell_yaml(p, measured=True, row=None):
     trim_lines = [
         "    place-shadow-slots: 8",
         "    place-turnover-floor: 8",
+        *(["    expert-fast-adapt: true", "    expert-early-promote: true"]
+          if p["cell"] == (4, 256) else []),
     ]
     body = [
         "server:",

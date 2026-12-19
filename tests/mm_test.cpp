@@ -2902,4 +2902,41 @@ TEST(deepseek41_typed_span_n_rows_matches_layout_run) {
     }
 }
 
+/* DeepSeek-V4.1's 3x3 aligner zero-pads non-multiple-of-3 grids, so a 1024x769 image (55x74 = 4070
+ * patches) produces 19*25 = 475 output rows even though 4070 / 9 = 452. When max_patches leaves
+ * fewer than 475 output rows (e.g. 4230 -> 470 rows), image_deepseek41 must reject the request
+ * cleanly instead of passing it to Ds41Vision::step() where rows > P/9 aborts the engine (#1367). */
+TEST(deepseek41_rejects_image_exceeding_padded_output_rows) {
+    VisionConfig c;
+    c.family = Family::DeepSeek41;
+    c.patch = 14;
+    c.temporal = 1;
+    c.merge = 3;
+    c.max_image_tokens = 1024;
+    c.image_token = "<image>";
+    c.tok_image = 100;
+    c.image_min_pixels = c.video_min_pixels = 295936;
+    const int64_t cap = (int64_t)c.max_image_tokens * c.merge * c.merge * c.patch * c.patch;
+    c.image_max_pixels = c.video_max_pixels = cap;
+    c.max_patches = 4230; /* 4230 >= 4070 patches, but 4230 / 9 = 470 < 475 padded rows */
+    c.min_frames = 1;
+    c.max_frames = 1;
+    c.fps = 1.0;
+
+    Processor p_tight;
+    REQUIRE_EQ(p_tight.init(c, one_tok), RAD_OK);
+    std::shared_ptr<Item> bad;
+    std::string why;
+    CHECK_EQ(p_tight.image_from(frame(0, 769, 1024), &bad, &why), RAD_E_INVAL);
+    CHECK(bad == nullptr);
+
+    c.max_patches = 4275; /* 4275 / 9 = 475 padded rows -> exact fit */
+    Processor p_fit;
+    REQUIRE_EQ(p_fit.init(c, one_tok), RAD_OK);
+    std::shared_ptr<Item> ok;
+    REQUIRE_EQ(p_fit.image_from(frame(0, 769, 1024), &ok, &why), RAD_OK);
+    REQUIRE(ok != nullptr);
+    CHECK_EQ(ok->row_at(ok->n_seg), (int64_t)475);
+}
+
 RAD_TEST_MAIN()

@@ -1,3 +1,8 @@
+> [!WARNING]
+> **Archived — Consolidated into [Pearcenator/RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab)**
+>
+> This standalone DeepSeek-V4.1-Flash Radiance 2.10.1 fork is no longer actively maintained. All active TP4 patches, verified 4× R9700 configs (`configs/tp4-ds41-256gib.yaml`), and v2.11.0 (ABI 52) builds now live in **[Pearcenator/RadianceTP4-Lab](https://github.com/Pearcenator/RadianceTP4-Lab)**, which stays rebased on upstream [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance) so work can be upstreamed cleanly.
+
 # Radiance DeepSeek V4.1 Flash
 
 This branch packages the DeepSeek-V4.1-Flash-1214 RDNA4 engine patch with example configs. The `upstream-pr/ds41-tp4-superopt` branch is engine-only for a single contribution to [StillDeadcode/radiance](https://codeberg.org/StillDeadcode/radiance). Packaging and GitHub CI stay here.
